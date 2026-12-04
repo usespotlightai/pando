@@ -6,7 +6,8 @@
 //! it, as any client of `pando serve` would. A mount attaches the branch there, on a ublk device
 //! the plugin picks (or over FUSE where the host has no ublk), makes an ext4 file system on a new
 //! empty branch, and mounts it under `<root>/mnt/<volume>`. The last unmount unmounts it, and
-//! detaches it, which publishes the branch; a remove deletes the branch.
+//! detaches it, which publishes the branch. A remove deletes the branch when the plugin made
+//! it, and keeps one the store held before.
 //!
 //! The attaches live in `pando serve`, so a restart of the plugin leaves them as they are. A
 //! restart of `pando serve` drains them and leaves their devices; the plugin checks each
@@ -206,6 +207,9 @@ struct Record {
     /// Make an ext4 file system at the next mount if the branch holds none.
     #[serde(default)]
     format: bool,
+    /// Who made the branch, and so whether a remove deletes it.
+    #[serde(default)]
+    origin: Origin,
     /// The ublk device number the volume was last attached on.
     #[serde(default)]
     device: Option<u32>,
@@ -219,6 +223,17 @@ struct Record {
     /// The callers it is mounted for.
     #[serde(default)]
     mounts: BTreeSet<String>,
+}
+
+/// Where a volume's branch came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Origin {
+    /// The store held it before the volume; a remove keeps it.
+    #[default]
+    Adopted,
+    /// The plugin made it for the volume; a remove deletes it.
+    Made,
 }
 
 /// A volume while the plugin runs: its record, gone once removed, and its attach.
@@ -798,7 +813,12 @@ impl Driver for Plugin {
             );
         }
         let mut format = false;
-        if !self.branch_exists(&o.store, &o.branch).await? {
+        let origin = if self.branch_exists(&o.store, &o.branch).await? {
+            Origin::Adopted
+        } else {
+            Origin::Made
+        };
+        if origin == Origin::Made {
             let size;
             let args: Vec<&OsStr> = match &o.start {
                 Start::Existing => bail!(
@@ -827,6 +847,7 @@ impl Driver for Plugin {
             store: o.store,
             branch: o.branch,
             format,
+            origin,
             device: None,
             fuse: self.fuse,
             attached: false,
@@ -851,7 +872,7 @@ impl Driver for Plugin {
             ))
             .into());
         }
-        if self.branch_exists(&r.store, &r.branch).await? {
+        if r.origin == Origin::Made && self.branch_exists(&r.store, &r.branch).await? {
             self.run(&r.store, name, &["delete".as_ref(), r.branch.as_ref()])
                 .await?;
         }
@@ -989,6 +1010,7 @@ impl Plugin {
             status: json!({
                 "store": r.store,
                 "branch": r.branch,
+                "remove_deletes_branch": r.origin == Origin::Made,
                 "device": device.filter(|_| r.attached),
                 "attached": r.attached,
                 "mounts": r.mounts.len(),

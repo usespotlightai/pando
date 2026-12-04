@@ -10,7 +10,8 @@
 # with `pando serve`, and after its restart the plugin attaches each volume again, which takes
 # the device over. A user outside the docker group cannot use the control socket. Runs once per
 # frontend in FRONTENDS (ublk fuse); FUSE skips the restarts, since a FUSE mount ends with the
-# daemon that made it. ublk ids from 90.
+# daemon that made it. Removing a volume deletes the branch the plugin made, and keeps one it
+# adopted. ublk ids from 90.
 TEST=volume
 # shellcheck source=SCRIPTDIR/lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -232,7 +233,16 @@ for fe in $FRONTENDS; do
 		check "the checkpoint holds what was written before it, and nothing after" "$got"
 	fi
 	as_user docker rm -f c2 >/dev/null
+	passes "a volume adopts a branch the store holds" as_user docker volume create -d pando -o store=t -o branch="$v2" "c-$fe"
+	passes "removing it" as_user docker volume rm "c-$fe"
+	prints "keeps the branch it adopted" "\"branch\":\"$v2\"" "$PANDO" --socket "$W/serve/t.sock" --json refs
 	timeout 300 sh -c "until docker -H unix://$DOCKER_SOCK volume rm $v2 >/dev/null 2>&1; do sleep 1; done"
+	out=$("$PANDO" --socket "$W/serve/t.sock" --json refs 2>&1)
+	if grep -qF "\"branch\":\"$v2\"" <<<"$out"; then
+		check "removing a volume deletes the branch the plugin made" "$out"
+	else
+		check "removing a volume deletes the branch the plugin made" ok
+	fi
 
 	prints "a docker user deletes the checkpoint" '"event":"deleted-checkpoint"' \
 		as_user "$PANDO" --json volume delete-checkpoint --store t "$snap"

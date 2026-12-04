@@ -179,7 +179,9 @@ store, the branch, and the device while the volume is attached.
 it under `/var/lib/pando-volume/mnt`. When the last one lets go, the plugin unmounts it and
 detaches it, which publishes the branch. `docker volume rm` waits for that publish to end:
 until then Docker reports the volume in use, so a retry finishes the remove. The remove deletes
-the branch from the store; checkpoints of it stay.
+the branch from the store when the plugin made it, from `from`, `checkpoint` or `size`; a
+branch the store held before the volume stays, as do checkpoints. `docker volume inspect` shows
+which in `remove_deletes_branch`.
 
 **Checkpoints.** `pando volume checkpoint VOLUME NAME` checkpoints a volume, mounted or not, and
 `pando volume delete-checkpoint --store STORE NAME` and `pando volume checkpoints --store STORE`
