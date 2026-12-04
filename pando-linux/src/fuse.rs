@@ -14,7 +14,7 @@
 
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,6 +55,8 @@ const FOPEN_DIRECT_IO: u32 = 1 << 0;
 const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 6;
 
 const FATTR_SIZE: u32 = 1 << 3;
+
+const NOTIFY_RESEND: i32 = 7;
 
 const FALLOC_KEEP_SIZE: u32 = 0x01;
 const FALLOC_PUNCH_HOLE: u32 = 0x02;
@@ -111,6 +113,16 @@ impl Default for FuseOptions {
     }
 }
 
+/// A FUSE frontend that serves a mount an earlier daemon left.
+#[derive(Debug)]
+pub struct Adopted {
+    /// The frontend, whose threads serve the mount.
+    pub frontend: FuseFrontend,
+    /// Whether the kernel took the notice to send again the requests the earlier daemon read
+    /// and did not answer; those requests wait for good when it did not.
+    pub resend: io::Result<()>,
+}
+
 /// The FUSE connection the threads serve.
 #[derive(Debug)]
 struct Conn {
@@ -145,6 +157,28 @@ impl FuseFrontend {
     ) -> io::Result<FuseFrontend> {
         let dir = dir.to_owned();
         dm::blocking(move || start(&rt, &vol, dir, opts)).await
+    }
+
+    /// Serves `vol` on runtime `rt` again in the FUSE mount at `dir` over `fd`, the mount's
+    /// connection, which an earlier daemon of the mount kept open: the kernel holds the mount,
+    /// its INIT and the loop device bound to the file, so none is made again. The kernel then
+    /// sends again each request the earlier daemon read and did not answer, on Linux 6.9 or
+    /// later; [`Adopted::resend`] says whether it took that notice. Fails with
+    /// [`io::ErrorKind::NotFound`] when no FUSE mount of Pando is at `dir`.
+    pub async fn adopt(
+        rt: Handle,
+        vol: Arc<Volume>,
+        dir: &Path,
+        fd: OwnedFd,
+        opts: FuseOptions,
+    ) -> io::Result<Adopted> {
+        let dir = dir.to_owned();
+        dm::blocking(move || adopt(&rt, &vol, dir, fd, opts)).await
+    }
+
+    /// The FUSE connection, which a later daemon may serve the mount over.
+    pub fn connection(&self) -> BorrowedFd<'_> {
+        self.conn.fd.as_fd()
     }
 
     /// The loop device bound to the file, `/dev/loopN`.
@@ -314,6 +348,47 @@ fn start(rt: &Handle, vol: &Arc<Volume>, dir: PathBuf, opts: FuseOptions) -> io:
         &options,
     )
     .map_err(|e| io::Error::new(e.kind(), format!("mount FUSE at {}: {e}", dir.display())))?;
+    let fe = serving(rt, vol, dir, fd, opts)?;
+    let bound = dm::attach_loop(&fe.file());
+    bind(fe, bound)
+}
+
+fn adopt(
+    rt: &Handle,
+    vol: &Arc<Volume>,
+    dir: PathBuf,
+    fd: OwnedFd,
+    opts: FuseOptions,
+) -> io::Result<Adopted> {
+    if !mounted(&dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no FUSE mount of Pando at {}", dir.display()),
+        ));
+    }
+    let fe = serving(rt, vol, dir, fd, opts)?;
+    let resend = fe.conn.notify(NOTIFY_RESEND);
+    let bound = match bound_loop(&fe.file()) {
+        Ok(Some(device)) => dm::open_loop(&device).map(|lfd| (device, lfd)),
+        Ok(None) => dm::attach_loop(&fe.file()),
+        Err(e) => Err(e),
+    };
+    Ok(Adopted {
+        frontend: bind(fe, bound)?,
+        resend,
+    })
+}
+
+/// A frontend whose threads serve the mount at `dir` over connection `fd`, with no loop device
+/// yet.
+fn serving(
+    rt: &Handle,
+    vol: &Arc<Volume>,
+    dir: PathBuf,
+    fd: OwnedFd,
+    opts: FuseOptions,
+) -> io::Result<FuseFrontend> {
+    let (uid, gid) = sys::ids();
     let conn = Arc::new(Conn {
         fd,
         stop: sys::eventfd()?,
@@ -323,7 +398,7 @@ fn start(rt: &Handle, vol: &Arc<Volume>, dir: PathBuf, opts: FuseOptions) -> io:
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
     });
-    let mut fe = FuseFrontend {
+    let fe = FuseFrontend {
         dir,
         device: PathBuf::new(),
         direct_io: false,
@@ -340,7 +415,15 @@ fn start(rt: &Handle, vol: &Arc<Volume>, dir: PathBuf, opts: FuseOptions) -> io:
         fe.threads.lock().push(t);
         Ok::<_, io::Error>(())
     });
-    let bound = spawned.and_then(|()| dm::attach_loop(&fe.file()));
+    match spawned {
+        Ok(()) => Ok(fe),
+        Err(e) => Err(fail(&fe, &e, "start the FUSE threads")),
+    }
+}
+
+/// `fe` with loop device `bound` over its file; on an error, the mount detached and the threads
+/// ended.
+fn bind(mut fe: FuseFrontend, bound: io::Result<(PathBuf, OwnedFd)>) -> io::Result<FuseFrontend> {
     match bound {
         Ok((device, lfd)) => {
             fe.direct_io = fs::read_to_string(
@@ -355,15 +438,56 @@ fn start(rt: &Handle, vol: &Arc<Volume>, dir: PathBuf, opts: FuseOptions) -> io:
             Ok(fe)
         }
         Err(e) => {
-            let _ = sys::umount(&fe.dir, libc::MNT_DETACH);
-            sys::eventfd_signal(&conn.stop);
-            let _ = join(std::mem::take(&mut *fe.threads.lock()));
-            Err(io::Error::new(
-                e.kind(),
-                format!("bind a loop device to {}: {e}", fe.file().display()),
-            ))
+            let what = format!("bind a loop device to {}", fe.file().display());
+            Err(fail(&fe, &e, &what))
         }
     }
+}
+
+/// `e` as the error of `what`, once the mount of `fe` is detached and its threads ended.
+fn fail(fe: &FuseFrontend, e: &io::Error, what: &str) -> io::Error {
+    let _ = sys::umount(&fe.dir, libc::MNT_DETACH);
+    sys::eventfd_signal(&fe.conn.stop);
+    let _ = join(std::mem::take(&mut *fe.threads.lock()));
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
+/// The directories where a FUSE file system of Pando is mounted.
+pub fn mounts() -> io::Result<Vec<PathBuf>> {
+    Ok(fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .filter_map(pando_mount)
+        .collect())
+}
+
+/// Whether a FUSE file system of Pando is mounted at `dir`.
+fn mounted(dir: &Path) -> io::Result<bool> {
+    Ok(mounts()?.iter().any(|m| m == dir))
+}
+
+/// The mount point of mountinfo line `line` when it is a FUSE file system of Pando.
+fn pando_mount(line: &str) -> Option<PathBuf> {
+    let fields: Vec<&str> = line.split(' ').collect();
+    let fstype = fields
+        .iter()
+        .position(|f| *f == "-")
+        .and_then(|i| fields.get(i + 1));
+    if fstype != Some(&"fuse.pando") {
+        return None;
+    }
+    fields.get(4).map(|a| unescape_mount_path(a))
+}
+
+/// The loop device bound to `file`, if one is.
+fn bound_loop(file: &Path) -> io::Result<Option<PathBuf>> {
+    for e in fs::read_dir("/sys/block")? {
+        let e = e?;
+        let backing = e.path().join("loop/backing_file");
+        if fs::read_to_string(&backing).is_ok_and(|b| Path::new(b.trim_end_matches('\n')) == file) {
+            return Ok(Some(Path::new("/dev").join(e.file_name())));
+        }
+    }
+    Ok(None)
 }
 
 fn join(threads: Vec<JoinHandle<io::Result<()>>>) -> io::Result<()> {
@@ -704,6 +828,12 @@ impl Conn {
         }
     }
 
+    /// Sends the kernel notice `code`, which carries no body.
+    fn notify(&self, code: i32) -> io::Result<()> {
+        let len = u32::try_from(OUT_HEADER).unwrap_or(u32::MAX);
+        sys::writev(self.fd.as_raw_fd(), &[&out_header(len, code, 0)]).map(drop)
+    }
+
     fn attr(&self, node: u64, size: u64) -> [u8; ATTR_LEN] {
         let (mode, nlink, size) = if node == ROOT {
             (libc::S_IFDIR | 0o700, 2, 0)
@@ -992,6 +1122,28 @@ mod tests {
         assert_eq!(dirents(2, 4096).len(), 32);
         assert_eq!(dirents(3, 4096), Vec::<u8>::new());
         assert_eq!(dirents(0, 40).len(), 32);
+    }
+
+    #[test]
+    fn only_a_fuse_mount_of_pando_counts() {
+        let line =
+            |at: &str, fstype: &str| format!("40 30 0:52 / {at} rw,nosuid shared:1 - {fstype} pando rw");
+        let dir = PathBuf::from("/var/lib/pando-volume/a b/fuse");
+        assert_eq!(
+            pando_mount(&line("/var/lib/pando-volume/a\\040b/fuse", "fuse.pando")),
+            Some(dir)
+        );
+        assert_eq!(
+            pando_mount(&line("/var/lib/pando-volume/a\\040b/fuse", "fuse.sshfs")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_notice_is_a_header_with_its_code_and_no_request() {
+        let h = out_header(16, NOTIFY_RESEND, 0);
+        assert_eq!(ne32(&h, 4), Some(7));
+        assert_eq!(ne64(&h, 8), Some(0));
     }
 
     #[test]

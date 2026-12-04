@@ -12,7 +12,7 @@
 //! The attaches live in `pando serve`, so a restart of the plugin leaves them as they are. A
 //! restart of `pando serve` drains them and leaves their devices; the plugin checks each
 //! mounted volume every few seconds and attaches it again with `--recover=auto`, which takes
-//! the device over.
+//! the device over, or the FUSE mount whose connection systemd kept for the new daemon.
 //!
 //! Each volume has a record, `<root>/volumes/<volume>.json`, written before each step that
 //! changes the host, so a plugin that restarts finds what it left: it watches each volume
@@ -69,9 +69,8 @@ pub(crate) enum Frontend {
     Auto,
     /// A ublk device per volume.
     Ublk,
-    /// A file in a FUSE mount, bound to a loop device, per volume. A FUSE mount ends with the
-    /// `pando serve` that made it, so a restart of it breaks the containers that use the
-    /// volume.
+    /// A file in a FUSE mount, bound to a loop device, per volume. A FUSE mount outlives a
+    /// restart of its `pando serve` only when systemd keeps its connection for the next one.
     Fuse,
 }
 
@@ -247,7 +246,7 @@ struct Slot {
 /// restarts.
 #[derive(Debug)]
 struct Live {
-    watch: Option<JoinHandle<()>>,
+    watch: JoinHandle<()>,
     /// Held while the watch attaches, so that a detach never runs beside an attach.
     busy: Arc<AsyncMutex<()>>,
 }
@@ -256,9 +255,7 @@ impl Live {
     /// Ends the watch once no attach of it is under way.
     async fn end(self) {
         let _busy = self.busy.lock().await;
-        if let Some(w) = self.watch {
-            w.abort();
-        }
+        self.watch.abort();
     }
 }
 
@@ -566,26 +563,32 @@ impl Plugin {
         })
     }
 
-    /// Attaches the branch of `r` in its `pando serve`; returns once its device serves. On ublk
-    /// it takes over a device that a daemon left, and fails with [`Failure::InUse`] while a live
-    /// daemon serves it already.
+    /// Attaches the branch of `r` in its `pando serve`; returns once its device serves. It takes
+    /// over a ublk device that a daemon left, or a FUSE mount whose connection systemd kept, and
+    /// fails with [`Failure::InUse`] while a live daemon serves the ublk device already. The FUSE
+    /// directory is never looked into, since a mount no daemon serves yet would hold the look
+    /// until one does.
     async fn attach(&self, r: &Record) -> Result<()> {
         if r.fuse {
-            std::fs::create_dir_all(self.fuse_dir(&r.name))?;
+            let dir = self.fuse_dir(&r.name);
+            match std::fs::create_dir(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(e).with_context(|| format!("make {}", dir.display()));
+                }
+                _ => {}
+            }
         }
         let state = self.state_dir(&r.name);
         let [how, at] = self.served(r)?;
-        let mut args: Vec<&OsStr> = vec![
+        let args: Vec<&OsStr> = vec![
             "attach".as_ref(),
             r.branch.as_ref(),
             "--state".as_ref(),
             state.as_os_str(),
             how.as_os_str(),
             at.as_os_str(),
+            "--recover=auto".as_ref(),
         ];
-        if !r.fuse {
-            args.push("--recover=auto".as_ref());
-        }
         let tag = format!("volume {}", r.name);
         let mut req = self.send(&r.store, &args).await?;
         let mut events = Vec::new();
@@ -651,11 +654,10 @@ impl Plugin {
     }
 
     /// The watch of `r`, which attaches it again whenever its `pando serve` no longer serves
-    /// it, as after that daemon restarted. A FUSE mount ends with its daemon, so a FUSE volume
-    /// is not watched.
+    /// it, as after that daemon restarted.
     fn watch(&self, r: &Record) -> Live {
         let busy = Arc::new(AsyncMutex::new(()));
-        let watch = (!r.fuse).then(|| {
+        let watch = {
             let me = self.me.upgrade();
             let r = r.clone();
             let busy = Arc::clone(&busy);
@@ -684,7 +686,7 @@ impl Plugin {
                     }
                 }
             })
-        });
+        };
         Live { watch, busy }
     }
 

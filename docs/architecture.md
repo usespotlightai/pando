@@ -139,4 +139,6 @@ settings and credentials stay in the daemon, which refuses a request for another
 A client that disconnects cancels its command, except `attach`, whose device keeps serving until
 `detach`. On SIGTERM or SIGINT the daemon takes no more requests, lets each attach drain as
 a lone `attach` would, and exits with status 75 while it holds their devices; `attach --recover`
-takes them over.
+takes them over. Under systemd it keeps each FUSE mount's connection in the unit's file
+descriptor store, so the next daemon gets the connection and `attach --fuse --recover` takes the
+mount over too; at its start a daemon closes each kept connection whose mount is gone.

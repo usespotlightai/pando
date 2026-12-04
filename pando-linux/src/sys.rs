@@ -201,6 +201,63 @@ pub(crate) fn poll_readable(fds: &[RawFd]) -> io::Result<Vec<bool>> {
     Ok(p.iter().map(|e| e.revents != 0).collect())
 }
 
+/// Sends datagram `msg` on connected socket `sock`, with descriptor `fd` attached when given.
+pub(crate) fn send_with_fd(sock: RawFd, msg: &[u8], fd: Option<RawFd>) -> io::Result<()> {
+    let int = u32::try_from(size_of::<libc::c_int>()).map_err(io::Error::other)?;
+    // SAFETY: CMSG_SPACE only computes a size.
+    let space = unsafe { libc::CMSG_SPACE(int) } as usize;
+    let mut control = vec![0u8; if fd.is_some() { space } else { 0 }];
+    let mut iov = libc::iovec {
+        iov_base: msg.as_ptr().cast_mut().cast(),
+        iov_len: msg.len(),
+    };
+    // SAFETY: msghdr is plain data, valid when zeroed.
+    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+    hdr.msg_iov = &raw mut iov;
+    hdr.msg_iovlen = 1;
+    if let Some(fd) = fd {
+        hdr.msg_control = control.as_mut_ptr().cast();
+        hdr.msg_controllen = control.len();
+        // SAFETY: `hdr` points at `control`, which has room for one header and one descriptor.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const hdr) };
+        if cmsg.is_null() {
+            return Err(io::Error::other("no room for the descriptor"));
+        }
+        // SAFETY: CMSG_LEN only computes a size.
+        let len = unsafe { libc::CMSG_LEN(int) } as usize;
+        // SAFETY: `cmsg` points at the first header inside `control`.
+        let head = unsafe { &mut *cmsg };
+        head.cmsg_level = libc::SOL_SOCKET;
+        head.cmsg_type = libc::SCM_RIGHTS;
+        head.cmsg_len = len;
+        // SAFETY: the data of the header has room for one descriptor inside `control`.
+        let data = unsafe { libc::CMSG_DATA(cmsg) };
+        // SAFETY: `data` is valid for the bytes of one descriptor and may be unaligned.
+        unsafe { std::ptr::write_unaligned(data.cast::<libc::c_int>(), fd) };
+    }
+    // SAFETY: `hdr` points at `iov` and `control`, which outlive the call; the kernel only
+    // reads them.
+    let n = unsafe { libc::sendmsg(sock, &raw const hdr, libc::MSG_NOSIGNAL) };
+    let sent = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    if sent == msg.len() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("sent {sent} of {} bytes", msg.len())))
+    }
+}
+
+/// Takes descriptor `fd`, which this process inherited, and sets it to close on exec.
+///
+/// # Safety
+///
+/// `fd` must be open and owned by nothing else in this process.
+pub(crate) unsafe fn adopt_inherited(fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: fcntl with F_SETFD takes no pointer.
+    check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    // SAFETY: the caller hands over `fd`, which is open and owned by nothing else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// The effective user and group of this process.
 pub(crate) fn ids() -> (u32, u32) {
     // SAFETY: geteuid takes no argument and cannot fail.

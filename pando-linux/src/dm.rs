@@ -671,6 +671,12 @@ pub(crate) fn attach_loop(image: &Path) -> io::Result<(PathBuf, OwnedFd)> {
     Ok((dev, lf.into()))
 }
 
+/// Opens loop device `device`, which an earlier process bound, so it stays bound while open.
+pub(crate) fn open_loop(device: &Path) -> io::Result<OwnedFd> {
+    let devt = sys_dev("block", file_name(device)?)?;
+    Ok(open_usable(device, true, Some(&devt))?.into())
+}
+
 /// Sets the size of loop device `device` to the current length of its image.
 pub(crate) fn refresh_loop(device: &Path) -> io::Result<()> {
     let devt = sys_dev("block", file_name(device)?)?;

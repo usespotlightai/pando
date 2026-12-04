@@ -106,6 +106,14 @@ impl Out {
 /// returns once every attach has drained, or a while after a second signal; the caller exits
 /// while the host holds the drained devices.
 pub(crate) async fn serve(host: Arc<Host>, socket: &Path) -> Result<()> {
+    match crate::device::forget_lost_fuse() {
+        Ok(lost) => {
+            for name in lost {
+                eprintln!("closed the kept FUSE connection {name}: its mount is gone");
+            }
+        }
+        Err(e) => eprintln!("close the kept FUSE connections whose mounts are gone: {e:#}"),
+    }
     let l = listen(socket).await?;
     let mut signals = Signals::new()?;
     eprintln!("serving on {}", socket.display());

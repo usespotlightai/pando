@@ -14,13 +14,14 @@
 
 mod bdi;
 mod dm;
+pub mod fd_store;
 mod fuse;
 mod sys;
 mod ublk;
 mod users;
 
 pub use dm::DmSwitch;
-pub use fuse::{FILE_NAME as FUSE_FILE, FuseFrontend, FuseOptions};
+pub use fuse::{Adopted, FILE_NAME as FUSE_FILE, FuseFrontend, FuseOptions, mounts as fuse_mounts};
 pub use ublk::{
     Daemon, Frontend, FrontendOptions, daemon, daemon_dead, delete, device_id, resize, stop, user_recovery,
 };
