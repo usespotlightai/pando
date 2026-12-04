@@ -42,6 +42,18 @@ impl Failure {
         }
     }
 
+    /// The failure that exit status `code` reports.
+    pub(crate) fn from_code(code: u8) -> Failure {
+        match code {
+            3 => Failure::InUse,
+            4 => Failure::StoreUnreachable,
+            5 => Failure::Fenced,
+            6 => Failure::Unsupported,
+            c if c == crate::device::TRY_AGAIN => Failure::TryAgain,
+            _ => Failure::Other,
+        }
+    }
+
     /// The name `--json` gives the failure.
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -67,6 +79,9 @@ impl Failure {
 }
 
 fn kind(e: &(dyn std::error::Error + 'static)) -> Option<Failure> {
+    if let Some(f) = e.downcast_ref::<Failed>() {
+        return Some(f.failure);
+    }
     if e.is::<InUse>() {
         return Some(Failure::InUse);
     }
@@ -93,6 +108,22 @@ fn kind(e: &(dyn std::error::Error + 'static)) -> Option<Failure> {
 fn store(e: &StoreError) -> Option<Failure> {
     matches!(e, StoreError::Transient { .. }).then_some(Failure::StoreUnreachable)
 }
+
+/// A command that failed in another process, such as `pando serve`: its message, and the
+/// kind its exit status gave.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    pub(crate) failure: Failure,
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Failed {}
 
 /// A device, mount or file another process holds, so the command left it as it was.
 #[derive(Debug)]

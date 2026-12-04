@@ -25,6 +25,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
@@ -289,6 +290,9 @@ fn request(host: &Host, cwd: Option<PathBuf>, args: Vec<OsString>) -> Result<Cli
     if matches!(cli.command, Command::Serve) {
         return other("the daemon is serving already".into());
     }
+    if matches!(cli.command, Command::VolumePlugin(_) | Command::Volume(_)) {
+        return other("volume-plugin and volume run only as their own process".into());
+    }
     if cli.store.identity_or(&host.remote) != host.identity {
         return other("this daemon serves another store; ask it without store options".into());
     }
@@ -350,33 +354,71 @@ fn encode_args(args: &[OsString]) -> Vec<u8> {
     b
 }
 
+/// A line of the daemon's answer to a request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Answered {
+    Out(String),
+    Err(String),
+    /// The command's exit code, the last line.
+    Exit(u8),
+}
+
+/// A request sent to the daemon, whose answer reads a line at a time. Dropping it before the
+/// exit code cancels the command, except an `attach`.
+pub(crate) struct Request {
+    lines: tokio::io::Lines<BufReader<OwnedReadHalf>>,
+    _w: OwnedWriteHalf,
+}
+
+impl Request {
+    /// Sends `args`, the arguments of a `pando` command line, with working directory `cwd`,
+    /// to the daemon on `socket`.
+    pub(crate) async fn send(socket: &Path, cwd: &Path, args: &[OsString]) -> Result<Request> {
+        let all: Vec<OsString> = std::iter::once(cwd.as_os_str().to_owned())
+            .chain(args.iter().cloned())
+            .collect();
+        let c = UnixStream::connect(socket).await.with_context(|| {
+            format!(
+                "connect to the daemon on {}; is `pando serve` running?",
+                socket.display()
+            )
+        })?;
+        let (r, mut w) = c.into_split();
+        w.write_all(&encode_args(&all)).await?;
+        Ok(Request {
+            lines: BufReader::new(r).lines(),
+            _w: w,
+        })
+    }
+
+    /// The next line of the answer; an error once the daemon closes the connection without
+    /// an exit code.
+    pub(crate) async fn next(&mut self) -> Result<Answered> {
+        let Some(line) = self.lines.next_line().await? else {
+            bail!("the daemon closed the connection before the command finished");
+        };
+        let (tag, text) = line.split_at(line.chars().next().map_or(0, char::len_utf8));
+        Ok(match tag {
+            "o" => Answered::Out(text.to_owned()),
+            "e" => Answered::Err(text.to_owned()),
+            "x" => Answered::Exit(text.parse().unwrap_or(1)),
+            _ => bail!("the daemon answered {line:?}"),
+        })
+    }
+}
+
 /// Sends this process's working directory and `args`, its arguments, to the daemon on
 /// `socket` and prints what it answers. The exit code is the command's.
 pub(crate) async fn client(socket: &Path, args: Vec<OsString>) -> Result<ExitCode> {
     let cwd = std::env::current_dir().context("the working directory")?;
-    let args: Vec<OsString> = std::iter::once(cwd.into_os_string()).chain(args).collect();
-    let c = UnixStream::connect(socket).await.with_context(|| {
-        format!(
-            "connect to the daemon on {}; is `pando serve` running?",
-            socket.display()
-        )
-    })?;
-    let (r, mut w) = c.into_split();
-    w.write_all(&encode_args(&args)).await?;
-    let mut lines = BufReader::new(r).lines();
-    while let Some(line) = lines.next_line().await? {
-        let (tag, text) = line.split_at(line.chars().next().map_or(0, char::len_utf8));
-        match tag {
-            "o" => println!("{text}"),
-            "e" => eprintln!("{text}"),
-            "x" => {
-                let code: u8 = text.parse().unwrap_or(1);
-                return Ok(ExitCode::from(code));
-            }
-            _ => bail!("the daemon answered {line:?}"),
+    let mut r = Request::send(socket, &cwd, &args).await?;
+    loop {
+        match r.next().await? {
+            Answered::Out(t) => println!("{t}"),
+            Answered::Err(t) => eprintln!("{t}"),
+            Answered::Exit(code) => return Ok(ExitCode::from(code)),
         }
     }
-    bail!("the daemon closed the connection before the command finished")
 }
 
 #[cfg(test)]

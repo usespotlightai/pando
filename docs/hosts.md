@@ -36,6 +36,11 @@ repository's release workflow from a commit on main.
 | `/etc/pando/attach/<name>.env` | one branch: `PANDO_BRANCH`, `PANDO_DEVICE` (`/dev/ublkbN`), and `PANDO_ATTACH_ARGS` for the other `attach` flags, such as `--remote`, `--dm`, `--images` and `--state` |
 | `/etc/pando/gc/<store>.env` | one store's GC, mode 0600: `PANDO_GC_ARGS` for its `gc` flags, such as `--remote` and `--delete`, and the store's credentials when they differ from the host's |
 | `/var/cache/pando-gc/<store>/` | the cache of `pando-gc@<store>.service` |
+| `/etc/systemd/system/pando-serve@.service` | the host daemon of one store, for Docker volumes, off until enabled for it (see [Docker volumes](#docker-volumes)) |
+| `/etc/systemd/system/pando-volume.service` | the Docker volume plugin, off until enabled |
+| `/etc/pando/stores/<store>.env` | one store of `pando-serve@<store>`, mode 0600: `PANDO_REMOTE`, the store's credentials as in `pando.env`, and `PANDO_ARGS` |
+| `/etc/pando/volume.env` | `PANDO_VOLUME_ARGS` for the flags of `pando volume-plugin`, such as `--frontend` |
+| `/var/cache/pando-serve/<store>/`, `/var/lib/pando-volume/` | the cache of `pando-serve@<store>`, and the volume plugin's records, branch state and mounts |
 
 Credentials go in the env file, never in `PANDO_ARGS` or `PANDO_ATTACH_ARGS`: those end up on
 the command line. Quote a value that holds spaces: `PANDO_ATTACH_ARGS="--state /data/state --dm b1"`.
@@ -133,6 +138,71 @@ always stay, so the log passes the budget while uploads fall behind, and so do t
 branch had not uploaded when it was attached, until its next attach. The journal, the state and
 the 128 MiB reserve come on top of the budget; leave room for them, and for writes during an
 outage, on the cache's disk.
+
+## Docker volumes
+
+Two kinds of units give Docker volumes backed by branches, so that any user who may use Docker
+gets a branch as a volume, with no root and no privileged container:
+
+- `pando-serve@<store>.service` runs `pando serve` for one store, on
+  `/run/pando/serve/<store>.sock`. It holds the store's connections, its cache and the attaches.
+- `pando-volume.service` runs `pando volume-plugin`, a Docker volume plugin named `pando`.
+  Docker, which runs as root, asks the plugin; the plugin runs `pando` commands on the
+  `pando serve` of the volume's store, as any client would, and makes and mounts the ext4 file
+  systems.
+
+Set them up once, as root:
+
+```bash
+(umask 077 && printf '%s\n' 'PANDO_REMOTE=s3://pando-eu' 'S3_BUCKET=…' 'S3_ENDPOINT=…' 'S3_REGION=…' \
+  'S3_ACCESS_KEY_ID=…' 'S3_SECRET_ACCESS_KEY=…' >/etc/pando/stores/pando-eu.env)
+```
+
+```bash
+systemctl enable --now pando-serve@pando-eu.service pando-volume.service
+```
+
+Each file in `/etc/pando/stores` is one store, named after the file. It holds `PANDO_REMOTE`,
+the store's credentials as in `pando.env`, and `PANDO_ARGS` for global flags such as
+`--cache-budget`; nothing from `pando.env` applies. Give each store its own unit; a new store
+needs no restart of the plugin.
+
+**Volumes.** `docker volume create -d pando -o store=pando-eu NAME` names a branch: `NAME`, or
+the one `-o branch=` gives. If the store holds no such branch, one option says where it starts:
+`-o from=BRANCH` copies a branch, `-o checkpoint=NAME` a checkpoint, and `-o size=10G` makes an
+empty one, with an ext4 file system made at its first mount. Without one, the branch must be in
+the store already, and must hold an ext4 file system. Names are letters, digits, `_`, `.` and
+`-`. A second `create` with the same name changes nothing. `docker volume inspect` shows the
+store, the branch, and the device while the volume is attached.
+
+**Mount and unmount.** The first container that mounts a volume attaches its branch and mounts
+it under `/var/lib/pando-volume/mnt`. When the last one lets go, the plugin unmounts it and
+detaches it, which publishes the branch. `docker volume rm` waits for that publish to end:
+until then Docker reports the volume in use, so a retry finishes the remove. The remove deletes
+the branch from the store; checkpoints of it stay.
+
+**Checkpoints.** `pando volume checkpoint VOLUME NAME` checkpoints a volume, mounted or not, and
+`pando volume delete-checkpoint --store STORE NAME` and `pando volume checkpoints --store STORE`
+manage them; see [cli.md](cli.md#volume). They ask the plugin on its control socket,
+`/run/pando-volume/control.sock`, which root and the group `docker` may use, so the user that
+runs containers needs no sudo for them either. `--control-group` names another group.
+
+**Restarts.** The attaches live in `pando serve`, so a restart of the plugin leaves every
+volume as it is. A restart of `pando-serve@<store>` drains its attaches and leaves their
+devices, as an [upgrade](#lifecycle) does; the plugin checks each mounted volume every 2 s and
+attaches it again with `--recover=auto`, which takes the device over, so the containers on it
+wait rather than fail. A crash of either is the same. `install.sh --restart` restarts both.
+After a reboot, the units and Docker start again; a volume a container still mounts attaches
+again at the next mount, and one that held writes the store did not is attached and published
+at the plugin's start. Each volume's record in `/var/lib/pando-volume/volumes` is written before
+each step that changes the host, so a crash at any point leaves a record the next plugin can
+finish from.
+
+**Frontends.** The plugin uses a ublk device per volume, numbered from 4096 (`--first-device`)
+so that `pando-attach@` units keep the lower numbers. On a host without ublk it serves each
+volume from a file in a FUSE mount through a loop device (`--frontend fuse`). A FUSE mount ends
+with the `pando serve` that made it, so a restart of `pando-serve@<store>` breaks the
+containers on its FUSE volumes: stop them first.
 
 ## A host that never comes back
 

@@ -11,6 +11,8 @@
 #   gc: pando-gc@ refuses a store with no env file, reports once on each of two stores, the
 #     branch's and an empty prefix, with a cache of its own for each, deletes nothing, and its
 #     timer runs once enabled for one store.
+#   serve: pando-serve@ runs `pando serve` for a store from /etc/pando/stores, with a cache of
+#     its own, and answers a command on its socket.
 # It changes this host's /usr/local and /etc, so it refuses a host where pando is installed.
 # Run as root with the ublk_drv module loaded. PANDO is the pando binary; RESULTS gets the log.
 # The store is MinIO from the kernel test image (tests/kernel), over TLS on 127.0.0.1:9100.
@@ -39,7 +41,8 @@ uid=$(id -u)
 [[ ${uid} == 0 ]] || fail "run as root"
 [[ -d /run/systemd/system ]] || fail "systemd is not running"
 [[ -e /dev/ublk-control ]] || fail "no /dev/ublk-control: load ublk_drv"
-units=(/etc/systemd/system/pando-attach@.service /etc/systemd/system/pando-gc@.service /etc/systemd/system/pando-gc@.timer)
+units=(/etc/systemd/system/pando-attach@.service /etc/systemd/system/pando-gc@.service /etc/systemd/system/pando-gc@.timer
+	/etc/systemd/system/pando-serve@.service /etc/systemd/system/pando-volume.service)
 for p in /usr/local/bin/pando /usr/local/lib/pando /etc/pando "${units[@]}"; do
 	[[ ! -e ${p} ]] || fail "${p} exists: this test installs pando and needs a host without it"
 done
@@ -56,15 +59,16 @@ store() {
 }
 
 cleanup() {
-	journalctl -u "${U}" -u "pando-gc@*" --no-pager >"${RESULTS}/systemd-journal.log" 2>&1
+	journalctl -u "${U}" -u "pando-gc@*" -u "pando-serve@*" --no-pager >"${RESULTS}/systemd-journal.log" 2>&1
 	[[ -n ${writer} ]] && kill "${writer}" 2>/dev/null
 	mountpoint -q "${MNT}" && umount -l "${MNT}"
 	systemctl stop "${U}" 2>/dev/null
 	[[ -b ${DEV} ]] && store pando detach --device "${DEV}" --force >/dev/null 2>&1
 	systemctl disable --now pando-gc@other.timer 2>/dev/null
-	systemctl reset-failed "${U}" "pando-gc@*" 2>/dev/null
+	systemctl stop pando-serve@sd.service 2>/dev/null
+	systemctl reset-failed "${U}" "pando-gc@*" "pando-serve@*" 2>/dev/null
 	docker rm -f pando-systemd-minio >/dev/null 2>&1
-	rm -rf /usr/local/bin/pando /usr/local/lib/pando /etc/pando /var/cache/pando-gc "${units[@]}"
+	rm -rf /usr/local/bin/pando /usr/local/lib/pando /etc/pando /var/cache/pando-gc /var/cache/pando-serve "${units[@]}"
 	systemctl daemon-reload
 	rm -rf "${W}"
 }
@@ -259,4 +263,14 @@ systemctl enable --now pando-gc@other.timer >>"${LOG}" 2>&1 || fail "gc: enablin
 [[ $(systemctl is-enabled pando-gc@root.timer 2>/dev/null || true) == disabled ]] || fail "gc: enabling one store's timer enabled another's"
 systemctl disable --now pando-gc@other.timer >>"${LOG}" 2>&1 || fail "gc: disabling the timer failed"
 say "gc: the timer runs for the one store it was enabled for"
+
+(umask 077 && grep -v '^PANDO_ARGS=' /etc/pando/pando.env >/etc/pando/stores/sd.env && echo 'PANDO_REMOTE=s3://' >>/etc/pando/stores/sd.env)
+systemctl start pando-serve@sd.service ||
+	fail "serve: the unit failed: $(journalctl -u pando-serve@sd.service --no-pager -o cat | tail -1 || true)"
+refs=$(/usr/local/bin/pando --socket /run/pando/serve/sd.sock --json refs 2>>"${LOG}")
+grep -q '"branch":"sd"' <<<"${refs}" || fail "serve: refs on its socket did not list branch sd: ${refs}"
+bound=$(cat /var/cache/pando-serve/sd/store || true)
+[[ ${bound} == *"|s3://" ]] || fail "serve: its cache is bound to ${bound}"
+systemctl stop pando-serve@sd.service || fail "serve: systemctl stop failed"
+say "serve: pando-serve@ answered on its socket, with a cache of its own"
 say "RESULT pass"

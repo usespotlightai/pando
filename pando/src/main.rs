@@ -12,6 +12,7 @@ mod device;
 mod exit;
 mod scope;
 mod serve;
+mod volume;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -157,6 +158,9 @@ enum Command {
     /// with why the daemon could not publish it. When `--publish-wait` runs out first, it
     /// exits with 75: the daemon may still be publishing, and `detach` again waits for it.
     Detach(device::DetachArgs),
+    /// Publishes what an attached branch holds while its device keeps serving; returns once
+    /// the store has every write the daemon acknowledged before the request.
+    Publish(device::PublishArgs),
     /// Reports how each branch attached on this host stands, one line each: the device or
     /// mount, the branch, how far its uploads are behind its flushes, and its state.
     Status(device::StatusArgs),
@@ -177,6 +181,13 @@ enum Command {
         #[arg(long)]
         confirm: String,
     },
+    /// Serves Docker's volume plugin API, so `docker volume create -d pando` makes a volume
+    /// backed by a branch. It runs each command on the `pando serve` of the volume's store and
+    /// mounts the volumes' file systems. Runs as root, as docs/hosts.md sets it up.
+    VolumePlugin(volume::PluginArgs),
+    /// Asks the volume plugin on this host to checkpoint a volume, delete a checkpoint or list
+    /// them; root and the plugin's group (docker) may.
+    Volume(volume::ClientArgs),
 }
 
 impl Command {
@@ -186,6 +197,9 @@ impl Command {
     fn access(&self) -> Option<Access> {
         match self {
             Command::Detach(_)
+            | Command::Publish(_)
+            | Command::VolumePlugin(_)
+            | Command::Volume(_)
             | Command::Resize(_)
             | Command::Status(_)
             | Command::CheckHost
@@ -260,6 +274,13 @@ impl Cli {
                     abs(p);
                 }
             }
+            Command::Publish(s) => {
+                for p in [&mut s.device, &mut s.fuse].into_iter().flatten() {
+                    abs(p);
+                }
+            }
+            Command::VolumePlugin(p) => p.resolve(cwd),
+            Command::Volume(v) => v.resolve(cwd),
             Command::Refs
             | Command::Init { .. }
             | Command::Branch { .. }
@@ -506,6 +527,18 @@ fn main() -> ExitCode {
 }
 
 async fn start(cli: Cli) -> Result<Exit> {
+    let cli = match cli {
+        Cli {
+            command: Command::VolumePlugin(args),
+            ..
+        } => return volume::plugin(args).await.map(Exit::Code),
+        Cli {
+            command: Command::Volume(args),
+            json,
+            ..
+        } => return volume::client(args, json).await.map(Exit::Code),
+        cli => cli,
+    };
     let serving = matches!(cli.command, Command::Serve);
     if let Some(socket) = cli.socket.as_deref().filter(|_| !serving) {
         return serve::client(socket, std::env::args_os().collect())
@@ -583,6 +616,9 @@ pub(crate) async fn run(host: &Host, command: Command, out: &Out) -> Result<()> 
             Ok(())
         }
         Command::Serve => bail!("serve runs only as its own process"),
+        Command::VolumePlugin(_) | Command::Volume(_) => {
+            bail!("volume-plugin and volume run only as their own process")
+        }
         Command::Advance { dst, src } => {
             branch::advance(ports, &dst, &src).await?;
             out.event(json!({"event": "advanced", "branch": dst, "to": src}));
@@ -642,6 +678,7 @@ pub(crate) async fn run(host: &Host, command: Command, out: &Out) -> Result<()> 
         Command::Detach(d) => device::detach(d, out).await,
         Command::Resize(r) => device::resize(r, out).await,
         Command::Status(s) => device::status(s, out).await,
+        Command::Publish(p) => device::publish(p, out).await,
         Command::CheckHost => device::check_host(out).await,
         Command::Stat => stat(&cache().await?, out).await,
         Command::Purge { confirm } => {

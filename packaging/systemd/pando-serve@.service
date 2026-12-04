@@ -1,0 +1,23 @@
+[Unit]
+Description=Pando host daemon of the store %i: runs pando commands sent to /run/pando/serve/%i.sock
+Documentation=https://github.com/usespotlightai/pando/blob/main/docs/hosts.md
+Wants=network-online.target
+After=network-online.target
+Before=docker.service pando-volume.service
+
+[Service]
+Type=notify
+EnvironmentFile=/etc/pando/stores/%i.env
+UnsetEnvironment=PANDO_SOCKET
+CacheDirectory=pando-serve/%i
+CacheDirectoryMode=0700
+ExecStart=/usr/local/bin/pando $PANDO_ARGS --remote ${PANDO_REMOTE} --cache /var/cache/pando-serve/%i serve --socket /run/pando/serve/%i.sock
+Restart=on-failure
+RestartSec=1s
+SuccessExitStatus=75
+RestartForceExitStatus=75
+KillMode=mixed
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=multi-user.target
