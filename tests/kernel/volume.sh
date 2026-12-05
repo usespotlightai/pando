@@ -5,13 +5,14 @@
 # `pando volume`, as Spotlight's host does: creates a volume with `docker volume create -d pando`,
 # writes to it from a container, checkpoints it while it is mounted, writes more, removes it, and
 # opens a new volume from the checkpoint, which holds the files from before the checkpoint and
-# none from after. With ublk, a SIGTERM and then a SIGKILL of the plugin, and then of
-# `pando serve`, while a container writes leave the container's mount working: the attaches stay
-# with `pando serve`, and after its restart the plugin attaches each volume again, which takes
-# the device over. A user outside the docker group cannot use the control socket. Runs once per
-# frontend in FRONTENDS (ublk fuse); FUSE skips the restarts, since a FUSE mount ends with the
-# daemon that made it. Removing a volume deletes the branch the plugin made, and keeps one it
-# adopted. ublk ids from 90.
+# none from after. A SIGTERM and then a SIGKILL of the plugin, and then of `pando serve`, while
+# a container writes leave the container's mount working: the attaches stay with `pando serve`,
+# and after its restart the plugin attaches each volume again, which takes the ublk device over,
+# or the FUSE mount whose connection fd_store.py, standing in for systemd, kept. A user outside
+# the docker group cannot use the control socket. Runs once per frontend in FRONTENDS
+# (ublk fuse). Removing a volume deletes the branch the plugin made, and keeps one it adopted.
+# A FUSE mount unmounted while no `pando serve` runs leaves no connection kept: the next one
+# closes it. ublk ids from 90.
 TEST=volume
 # shellcheck source=SCRIPTDIR/lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -19,6 +20,7 @@ W=/data/$TEST
 FRONTENDS=${FRONTENDS:-ublk fuse}
 DOCKER_SOCK=/run/docker.sock
 plugin=
+supervisor=
 served=
 dockerd=
 fails=0
@@ -64,22 +66,35 @@ as_user() {
 # in_container <name> <sh script>: runs a script in a running container as the docker user.
 in_container() { as_user docker exec "$1" sh -c "$2"; }
 
+# start_serve: runs `pando serve` under fd_store.py, which runs it again whenever it exits.
 start_serve() {
-	"$PANDO" --remote "s3://$TEST-$RUN" --cache "$W/cache" serve --socket "$W/serve/t.sock" >>"$W/serve.log" 2>&1 &
-	served=$!
+	python3 "$(dirname "$0")/fd_store.py" "$W/serve.pid" \
+		"$PANDO" --remote "s3://$TEST-$RUN" --cache "$W/cache" serve --socket "$W/serve/t.sock" >>"$W/serve.log" 2>&1 &
+	supervisor=$!
+	serve_up
+}
+
+# serve_up [old pid]: waits until a `pando serve` other than the old one answers, and sets
+# served to its pid.
+serve_up() {
 	for _ in $(seq 600); do
-		[[ -S $W/serve/t.sock ]] && return 0
-		kill -0 "$served" 2>/dev/null || return 1
-		sleep 0.05
+		kill -0 "$supervisor" 2>/dev/null || return 1
+		served=$(cat "$W/serve.pid" 2>/dev/null)
+		if [[ -n $served && $served != "${1:-}" ]] &&
+			"$PANDO" --socket "$W/serve/t.sock" refs >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 0.2
 	done
 	return 1
 }
 
 stop_serve() {
-	[[ -n $served ]] || return 0
-	kill -TERM "$served" 2>/dev/null
-	exited "$served" 120 || kill -9 "$served" 2>/dev/null
-	wait "$served" 2>/dev/null
+	[[ -n $supervisor ]] || return 0
+	kill -TERM "$supervisor" 2>/dev/null
+	exited "$supervisor" 120 || kill -9 "$supervisor" "$served" 2>/dev/null
+	wait "$supervisor" 2>/dev/null
+	supervisor=
 	served=
 }
 
@@ -192,32 +207,33 @@ for fe in $FRONTENDS; do
 		"$PANDO" volume checkpoints --store t
 	in_container c1 'head -c 1048576 /dev/urandom >/w/after && sync'
 
-	if [[ $fe = ublk ]]; then
-		in_container c1 'head -c 4194304 /dev/urandom >/w/g && sha256sum /w/g >/w/g.sum && sync'
-		for sig in TERM KILL; do
-			kill -"$sig" "$plugin"
-			exited "$plugin" 120 || kill -9 "$plugin"
-			wait "$plugin" 2>/dev/null
-			plugin=
-			if ! start_plugin ublk; then
-				check "the plugin starts again after SIG$sig" "$(tail -3 "$W/plugin.log" | tr '\n' ' ' || true)"
-				break
-			fi
-			passes "the mount works on after SIG$sig to the plugin" timeout 120 \
-				docker -H unix://$DOCKER_SOCK exec c1 sh -c "head -c 1048576 /dev/urandom >/w/p$sig && sync && sha256sum -c /w/g.sum"
-		done
-		for sig in TERM KILL; do
-			kill -"$sig" "$served"
-			exited "$served" 120 || kill -9 "$served"
-			wait "$served" 2>/dev/null
-			served=
-			if ! start_serve; then
-				check "pando serve starts again after SIG$sig" "$(tail -3 "$W/serve.log" | tr '\n' ' ' || true)"
-				break
-			fi
-			passes "the mount works on after SIG$sig to pando serve" timeout 120 \
-				docker -H unix://$DOCKER_SOCK exec c1 sh -c "head -c 1048576 /dev/urandom >/w/s$sig && sync && sha256sum -c /w/g.sum"
-		done
+	in_container c1 'head -c 4194304 /dev/urandom >/w/g && sha256sum /w/g >/w/g.sum && sync'
+	for sig in TERM KILL; do
+		kill -"$sig" "$plugin"
+		exited "$plugin" 120 || kill -9 "$plugin"
+		wait "$plugin" 2>/dev/null
+		plugin=
+		if ! start_plugin "$fe"; then
+			check "the plugin starts again after SIG$sig" "$(tail -3 "$W/plugin.log" | tr '\n' ' ' || true)"
+			break
+		fi
+		passes "the mount works on after SIG$sig to the plugin" timeout 120 \
+			docker -H unix://$DOCKER_SOCK exec c1 sh -c "head -c 1048576 /dev/urandom >/w/p$sig && sync && sha256sum -c /w/g.sum"
+	done
+	for sig in TERM KILL; do
+		old=$served
+		docker -H unix://$DOCKER_SOCK exec -d c1 sh -c "head -c 2097152 /dev/urandom >/w/w$sig && sync"
+		kill -"$sig" "$old"
+		exited "$old" 120 || kill -9 "$old"
+		if ! serve_up "$old"; then
+			check "pando serve starts again after SIG$sig" "$(tail -3 "$W/serve.log" | tr '\n' ' ' || true)"
+			break
+		fi
+		passes "the mount works on after SIG$sig to pando serve" timeout 120 \
+			docker -H unix://$DOCKER_SOCK exec c1 sh -c "head -c 1048576 /dev/urandom >/w/s$sig && sync && sha256sum -c /w/g.sum"
+	done
+	if [[ $fe = fuse ]]; then
+		prints "systemd's stand-in kept the FUSE connection" "kept 1 as fuse-" cat "$W/serve.log"
 	fi
 
 	as_user docker rm -f c1 >/dev/null
@@ -252,6 +268,36 @@ for fe in $FRONTENDS; do
 	if [[ -z $left ]]; then check "no volume is left" ok; else check "no volume is left" "$left"; fi
 	stop_plugin
 done
+
+if [[ " $FRONTENDS " = *" fuse "* ]]; then
+	say "-- a FUSE mount gone while pando serve is down"
+	lost=lost-$RUN
+	mkdir -p "$W/lost"
+	passes "a branch for it" "$PANDO" --socket "$W/serve/t.sock" init "$lost" 67108864
+	"$PANDO" --socket "$W/serve/t.sock" --json attach "$lost" --fuse "$W/lost" --state "$W/lost-state" \
+		>"$W/lost.log" 2>&1 &
+	client=$!
+	passes "a FUSE attach serves" timeout 60 sh -c "until grep -q '\"event\":\"attached\"' $W/lost.log; do sleep 0.2; done"
+	touch "$W/serve.pid.hold"
+	old=$served
+	kill -TERM "$old"
+	exited "$old" 120 || kill -9 "$old"
+	umount -l "$W/lost"
+	rm -f "$W/serve.pid.hold"
+	if serve_up "$old"; then
+		name=$(grep -o 'closed the kept FUSE connection fuse-[0-9a-f]*' "$W/serve.log" | tail -1 | awk '{print $NF}')
+		if [[ -n $name ]]; then
+			check "the next pando serve closes the connection of a mount that is gone" ok
+			prints "and asks systemd to close its copy" "closed 1 kept as $name" cat "$W/serve.log"
+		else
+			check "the next pando serve closes the connection of a mount that is gone" "$(tail -5 "$W/serve.log" || true)"
+		fi
+	else
+		check "pando serve starts again" "$(tail -3 "$W/serve.log" | tr '\n' ' ' || true)"
+	fi
+	kill "$client" 2>/dev/null
+	wait "$client" 2>/dev/null
+fi
 
 if [[ $fails = 0 ]]; then say "RESULT pass"; else say "RESULT FAIL ($fails checks)"; fi
 [[ $fails = 0 ]]

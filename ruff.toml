@@ -18,3 +18,4 @@ quote-style = "double"
 
 [lint.per-file-ignores]
 "bench/agentcore/probe.py" = ["INP001"] # a standalone script copied into the probe image
+"tests/kernel/fd_store.py" = ["S606"]   # it runs the command it supervises, as systemd does

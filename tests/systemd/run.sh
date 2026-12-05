@@ -15,6 +15,9 @@
 #     its own, and answers a command on its socket.
 #   volume: pando-volume.service, with the FUSE frontend, makes a volume for `docker volume
 #     create -d pando` on that store; a container mounts it and writes files.
+#   takeover: systemd keeps the FUSE connection in the fd store of pando-serve@; a systemctl
+#     restart of it while a write is in flight leaves the container's files and writes working.
+#     Skipped, and only this step, on Linux before 6.9, which lacks FUSE_NOTIFY_RESEND.
 #   remove: the container goes, the plugin publishes the branch, and `docker volume rm` then
 #     deletes the branch the plugin made.
 # It changes this host's /usr/local and /etc, so it refuses a host where pando is installed.
@@ -306,6 +309,42 @@ docker run -d --name "${CTR}" --network none -v "${VOL}":/w --entrypoint sleep p
 in_ctr 'head -c 8388608 /dev/urandom >/w/a && sha256sum /w/a >/w/a.sum && sync' || fail "volume: a write failed"
 in_ctr 'sha256sum -c /w/a.sum' >>"${LOG}" 2>&1 || fail "volume: /w/a differs from what was written"
 say "volume: a container writes to a FUSE volume of pando-volume.service"
+
+kernel=$(uname -r)
+say "kernel: ${kernel}"
+IFS=.- read -r kmajor kminor _ <<<"${kernel}"
+if ((kmajor > 6 || (kmajor == 6 && kminor >= 9))); then
+	kept=$(systemctl show -P NFileDescriptorStore pando-serve@sd.service)
+	if [[ -z ${kept} ]]; then
+		say "takeover: this systemd does not show how many descriptors it keeps"
+	elif [[ ${kept} != 1 ]]; then
+		fail "takeover: systemd keeps ${kept} descriptors for pando-serve@sd, not the one FUSE connection"
+	fi
+	first=$(systemctl show -P MainPID pando-serve@sd.service)
+	t0=$(date '+%Y-%m-%d %H:%M:%S')
+	docker exec -d "${CTR}" sh -c 'head -c 4194304 /dev/urandom >/w/during && sync' || fail "takeover: the writer did not start"
+	systemctl restart pando-serve@sd.service ||
+		fail "takeover: systemctl restart failed: $(journalctl -u pando-serve@sd.service --no-pager -o cat | tail -1 || true)"
+	second=$(systemctl show -P MainPID pando-serve@sd.service)
+	[[ ${second} != "${first}" ]] || fail "takeover: pando-serve@sd was not restarted"
+	again=
+	for _ in $(seq 120); do
+		if journalctl -u pando-volume.service --since "${t0}" --no-pager -o cat | grep -q "${VOL}: attached again"; then
+			again=1
+			break
+		fi
+		sleep 1
+	done
+	[[ -n ${again} ]] || fail "takeover: the plugin did not attach ${VOL} again"
+	timeout 120 docker exec "${CTR}" sh -c 'sha256sum -c /w/a.sum' >>"${LOG}" 2>&1 ||
+		fail "takeover: /w/a differs from what was written"
+	timeout 120 docker exec "${CTR}" sh -c \
+		'head -c 4194304 /dev/urandom >/w/b && sha256sum /w/b >/w/b.sum && sync && sha256sum -c /w/b.sum' >>"${LOG}" 2>&1 ||
+		fail "takeover: a write after the restart failed"
+	say "takeover: after systemctl restart pando-serve@sd the volume holds its files and takes writes"
+else
+	say "takeover: skipped: Linux ${kernel} is older than 6.9, which FUSE_NOTIFY_RESEND needs"
+fi
 
 docker rm -f "${CTR}" >>"${LOG}" 2>&1 || fail "remove: docker rm failed"
 root0=$(grep -o '"root":"[^"]*"' <<<"${made}")

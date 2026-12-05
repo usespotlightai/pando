@@ -48,8 +48,9 @@ then.
 
 - `attached`: the device serves. `block_device` is the device to make and mount the file system
   on: the device-mapper device with `--dm`, else `device`. `generation` is this writer's
-  generation, one past the ref's when it opened. `recovered` is true when it took the device over
-  from a daemon that died; `rejoined` when it kept the local image a drained daemon left. With `--fuse`,
+  generation, one past the ref's when it opened. `recovered` is true when it took the device, or
+  the FUSE mount, over from a daemon that died; `rejoined` when it kept the local image a drained
+  daemon left. With `--fuse`,
   `device` is the loop device and the line also has `fuse`, `file` and `direct_io`.
 - `state`: how the branch stands changed. `state` is `serving`, `lagging` (uploads are a minute
   behind the flushes, as while the store is unreachable), `disk-full` (the cache's disk is

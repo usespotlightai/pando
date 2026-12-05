@@ -18,6 +18,8 @@ SuccessExitStatus=75
 RestartForceExitStatus=75
 KillMode=mixed
 TimeoutStopSec=5min
+FileDescriptorStoreMax=4096
+FileDescriptorStorePreserve=yes
 
 [Install]
 WantedBy=multi-user.target

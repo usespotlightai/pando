@@ -12,8 +12,12 @@
 //!
 //! On SIGTERM or SIGINT an attach drains: it publishes what the branch holds, for at most
 //! `--drain-wait`, and exits with [`TRY_AGAIN`] without stopping the device. The kernel holds a
-//! ublk device's I/O until `attach --recover` takes it over; a FUSE mount ends with its daemon,
-//! and the next `attach` of the branch on this host publishes the writes it left.
+//! ublk device's I/O until `attach --recover` takes it over. A daemon that systemd started with
+//! a notify socket keeps each FUSE mount's connection in systemd's file descriptor store, as
+//! `fuse-<hash of the mount>`, so the mount outlives the daemon until `attach --fuse --recover`
+//! serves it again, and the kernel sends that daemon the requests the last one left unanswered.
+//! Without the store a FUSE mount ends with its daemon, and the next `attach` of the branch on
+//! this host publishes the writes it left.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -69,15 +73,16 @@ enum Served {
     Fuse(std::sync::Arc<pando_linux::FuseFrontend>),
 }
 
-/// When `attach` takes over a device whose daemon died.
+/// When `attach` takes over a device whose daemon died, or a FUSE mount whose connection
+/// systemd kept for this daemon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Recover {
-    /// Add a new device.
+    /// Add a new device or mount.
     Never,
-    /// Take over the device; fail if it has none or its daemon lives.
+    /// Take over the device or mount; fail if there is none or the device's daemon lives.
     Always,
-    /// Take over the device if it is there, as after a crash or a drain; add a new one if it is
-    /// not, as after a reboot. Fail if its daemon lives.
+    /// Take over the device or mount if it is there, as after a crash or a drain; add a new one
+    /// if it is not, as after a reboot. Fail if the device's daemon lives.
     Auto,
 }
 
@@ -95,8 +100,9 @@ pub(crate) struct AttachArgs {
     /// Serve the branch as the file disk.img in a FUSE mount at this directory, bound to a
     /// free loop device, for a kernel without ublk. The attach prints the loop device; make
     /// and mount the file system on it. Works without --dm and --images; unmount it, then
-    /// `detach --fuse` publishes the branch. A signal syncs the file system and publishes,
-    /// but the mount ends with the daemon, so unmount first.
+    /// `detach --fuse` publishes the branch. A signal syncs the file system and publishes;
+    /// the mount ends with the daemon unless systemd keeps its connection for the next one,
+    /// which `--recover` takes over, so unmount first elsewhere.
     #[arg(long)]
     pub(crate) fuse: Option<PathBuf>,
     /// Mount through this device-mapper device, /dev/mapper/<NAME>, over the ublk device.
@@ -147,8 +153,8 @@ pub(crate) struct AttachArgs {
     /// After the first reads, fetch every chunk with this many parallel fetches (0: none).
     #[arg(long, default_value_t = 0)]
     pub(crate) hydrate: usize,
-    /// Take over a device whose daemon died, with the requests it had in flight. `--recover`
-    /// alone is `always`.
+    /// Take over a device whose daemon died, or a FUSE mount whose connection systemd kept, with
+    /// the requests it had in flight. `--recover` alone is `always`.
     #[arg(long, value_enum, default_value_t = Recover::Never, num_args = 0..=1, default_missing_value = "always", require_equals = true)]
     pub(crate) recover: Recover,
     /// On SIGTERM or SIGINT, how long to wait for the store to hold every write acknowledged
@@ -252,7 +258,9 @@ pub(crate) struct ResizeArgs {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{attach, check_host, detach, notify, publish, resize, status, supported};
+pub(crate) use linux::{
+    attach, check_host, detach, forget_lost_fuse, notify, publish, resize, status, supported,
+};
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn attach(
@@ -303,6 +311,13 @@ pub(crate) async fn publish(_: PublishArgs, _: &crate::Out) -> anyhow::Result<()
 /// Linux.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn notify(_: &str) {}
+
+/// Closes the FUSE connections systemd passed to this daemon whose mounts are gone; there are
+/// none off Linux.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn forget_lost_fuse() -> anyhow::Result<Vec<String>> {
+    Ok(Vec::new())
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -479,7 +494,15 @@ mod linux {
     }
 
     /// Reports that the loop device of the FUSE mount at `dir` serves branch `name`.
-    fn attached_fuse(out: &Out, name: &str, att: &Attachment, dir: &Path, fe: &FuseFrontend, took: Duration) {
+    fn attached_fuse(
+        out: &Out,
+        name: &str,
+        att: &Attachment,
+        dir: &Path,
+        fe: &FuseFrontend,
+        recovered: bool,
+        took: Duration,
+    ) {
         out.result(
             format!(
                 "attached {name} as {} in {took:.1?}: {}, {}",
@@ -501,7 +524,7 @@ mod linux {
                 "direct_io": fe.direct_io(),
                 "generation": att.volume().generation(),
                 "rejoined": att.rejoined(),
-                "recovered": false,
+                "recovered": recovered,
                 "took_ms": millis(took),
             }),
         );
@@ -521,19 +544,23 @@ mod linux {
         if a.dm.is_some() || a.images.is_some() {
             bail!("--fuse serves the branch without device-mapper; leave out --dm and --images");
         }
-        if a.recover != Recover::Never {
+        let key = fuse_key(&dir);
+        let kept = (a.recover != Recover::Never)
+            .then(|| pando_linux::fd_store::take(&key))
+            .flatten();
+        if a.recover == Recover::Always && kept.is_none() {
             bail!(
-                "--fuse cannot take over a mount: a FUSE mount ends with its daemon, and a new \
-                 attach of the branch publishes what the last one left on this host"
+                "no FUSE connection of {} was kept for this daemon; a mount is kept only by a \
+                 daemon systemd started with a notify socket and a file descriptor store",
+                dir.display()
             );
         }
         let t0 = Instant::now();
         let switch: Arc<dyn DeviceSwitch> = Arc::new(DmSwitch::new());
         let opts = options(&a, &store, false);
         let att = Arc::new(Attachment::open(ports, Some(switch), cache, &a.state, &a.name, opts).await?);
-        let fopts = FuseOptions { threads: a.queues };
-        let fe = match FuseFrontend::start(Handle::current(), Arc::clone(att.volume()), &dir, fopts).await {
-            Ok(fe) => Arc::new(fe),
+        let (fe, recovered) = match fuse_frontend(&a, &att, &dir, &key, kept, out).await {
+            Ok((fe, recovered)) => (Arc::new(fe), recovered),
             Err(e) => {
                 if let Err(fe) = finish(att, &a.name, out).await {
                     out.err(format!("{fe:#}"));
@@ -542,7 +569,7 @@ mod linux {
             }
         };
         limit_dirty(fe.device(), a.dirty_limit, out).await;
-        attached_fuse(out, &a.name, &att, &dir, &fe, t0.elapsed());
+        attached_fuse(out, &a.name, &att, &dir, &fe, recovered, t0.elapsed());
         let mut signals = Signals::new()?;
         if out.is_stdio() {
             notify("READY=1");
@@ -582,6 +609,12 @@ mod linux {
             });
         }
         drop(fe);
+        if let Err(e) = pando_linux::fd_store::forget(&key) {
+            out.err(format!(
+                "close the kept FUSE connection of {}: {e}",
+                dir.display()
+            ));
+        }
         let finished = finish(att, &a.name, out).await;
         let waiter = waiting
             .lock()
@@ -598,6 +631,53 @@ mod linux {
         }
         finished?;
         Ok(Ended::Detached)
+    }
+
+    /// The frontend of the FUSE mount at `dir`, and whether it serves a mount an earlier daemon
+    /// left: over connection `kept` when given and the mount is still there, else a new mount,
+    /// whose connection systemd keeps as `key` when this daemon has a notify socket.
+    async fn fuse_frontend(
+        a: &AttachArgs,
+        att: &Attachment,
+        dir: &Path,
+        key: &str,
+        kept: Option<std::os::fd::OwnedFd>,
+        out: &Out,
+    ) -> std::io::Result<(FuseFrontend, bool)> {
+        let fopts = FuseOptions { threads: a.queues };
+        let vol = Arc::clone(att.volume());
+        if let Some(fd) = kept {
+            match FuseFrontend::adopt(Handle::current(), Arc::clone(&vol), dir, fd, fopts).await {
+                Ok(adopted) => {
+                    if let Err(e) = &adopted.resend {
+                        out.err(format!(
+                            "{}: the kernel refused to send the requests the last daemon left \
+                             unanswered again, so they never end ({e}); this needs Linux 6.9 or later",
+                            dir.display()
+                        ));
+                    }
+                    return Ok((adopted.frontend, true));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound && a.recover == Recover::Auto => {
+                    out.line(format!("{e}: mounting it again"));
+                    if let Err(e) = pando_linux::fd_store::forget(key) {
+                        out.err(format!(
+                            "close the kept FUSE connection of {}: {e}",
+                            dir.display()
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let fe = FuseFrontend::start(Handle::current(), vol, dir, fopts).await?;
+        if let Err(e) = pando_linux::fd_store::keep(key, fe.connection()) {
+            out.err(format!(
+                "{}: systemd does not keep the FUSE connection, so the mount ends with this daemon: {e}",
+                dir.display()
+            ));
+        }
+        Ok((fe, false))
     }
 
     /// Stops the tasks an attach ran beside its frontend once the frontend stopped or a signal
@@ -997,9 +1077,42 @@ mod linux {
     /// The control socket of the daemon that serves a branch in the FUSE mount at `dir`, the
     /// same for every spelling of the path.
     fn fuse_control_path(dir: &Path) -> PathBuf {
+        Path::new(CONTROL_DIR).join(format!("{}.sock", fuse_key(dir)))
+    }
+
+    /// Closes each FUSE connection systemd passed to this daemon whose mount is gone, as after
+    /// an unmount while no daemon ran, and asks systemd to close its copy, so systemd keeps no
+    /// connection that no attach can take over; their names.
+    pub(crate) fn forget_lost_fuse() -> Result<Vec<String>> {
+        let passed = pando_linux::fd_store::names();
+        if passed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mounted = pando_linux::fuse_mounts().context("list the FUSE mounts")?;
+        let lost = lost_fuse(&passed, &mounted);
+        for name in &lost {
+            while pando_linux::fd_store::take(name).is_some() {}
+            pando_linux::fd_store::forget(name)
+                .with_context(|| format!("ask systemd to close the FUSE connection {name}"))?;
+        }
+        Ok(lost)
+    }
+
+    /// The names among `passed` of FUSE connections whose mount is not among `mounted`.
+    fn lost_fuse(passed: &[String], mounted: &[PathBuf]) -> Vec<String> {
+        let live: std::collections::BTreeSet<String> = mounted.iter().map(|m| fuse_key(m)).collect();
+        passed
+            .iter()
+            .filter(|n| n.starts_with("fuse-") && !live.contains(*n))
+            .cloned()
+            .collect()
+    }
+
+    /// The name of the FUSE mount at `dir`, `fuse-<hash>`, the same for every spelling of the
+    /// path.
+    fn fuse_key(dir: &Path) -> String {
         let dir: PathBuf = dir.components().collect();
-        let h = Hash::of(dir.as_os_str().as_encoded_bytes()).short();
-        Path::new(CONTROL_DIR).join(format!("fuse-{h}.sock"))
+        format!("fuse-{}", Hash::of(dir.as_os_str().as_encoded_bytes()).short())
     }
 
     /// Listens on control socket `p`, in a directory only root may enter.
@@ -1789,6 +1902,17 @@ mod linux {
                 Standing::parse("error no such branch").unwrap_err().to_string(),
                 "no such branch"
             );
+        }
+
+        #[test]
+        fn only_connections_whose_mount_is_gone_are_lost() {
+            let mounted = [PathBuf::from("/mnt/a")];
+            let passed = [
+                fuse_key(Path::new("/mnt/a")),
+                fuse_key(Path::new("/mnt/b")),
+                "other".to_owned(),
+            ];
+            assert_eq!(lost_fuse(&passed, &mounted), [fuse_key(Path::new("/mnt/b"))]);
         }
 
         #[test]

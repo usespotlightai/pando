@@ -192,8 +192,8 @@ runs containers needs no sudo for them either. `--control-group` names another g
 **Restarts.** The attaches live in `pando serve`, so a restart of the plugin leaves every
 volume as it is. A restart of `pando-serve@<store>` drains its attaches and leaves their
 devices, as an [upgrade](#lifecycle) does; the plugin checks each mounted volume every 2 s and
-attaches it again with `--recover=auto`, which takes the device over, so the containers on it
-wait rather than fail. A crash of either is the same. `install.sh --restart` restarts both.
+attaches it again with `--recover=auto`, which takes the device over, or the FUSE mount (see
+Frontends), so the containers on it wait rather than fail. A crash of either is the same. `install.sh --restart` restarts both.
 After a reboot, the units and Docker start again; a volume a container still mounts attaches
 again at the next mount, and one that held writes the store did not is attached and published
 at the plugin's start. Each volume's record in `/var/lib/pando-volume/volumes` is written before
@@ -203,8 +203,14 @@ finish from.
 **Frontends.** The plugin uses a ublk device per volume, numbered from 4096 (`--first-device`)
 so that `pando-attach@` units keep the lower numbers. On a host without ublk it serves each
 volume from a file in a FUSE mount through a loop device (`--frontend fuse`). A FUSE mount ends
-with the `pando serve` that made it, so a restart of `pando-serve@<store>` breaks the
-containers on its FUSE volumes: stop them first.
+when nothing holds its connection, so `pando serve` hands each one to systemd's file descriptor
+store (`FileDescriptorStoreMax=` in `pando-serve@.service`). systemd gives the connections to the
+next `pando serve`, whose `attach --fuse --recover=auto` serves the mount again; the kernel
+sends it the requests the last daemon read and left unanswered, which needs Linux 6.9 or later.
+On an older kernel those requests never end, so stop the containers on FUSE volumes before a
+restart of `pando-serve@<store>` there. A new `pando serve` closes each kept connection whose
+mount is gone, as after an unmount while no daemon ran, so systemd keeps only connections an
+attach can take over.
 
 ## A host that never comes back
 
