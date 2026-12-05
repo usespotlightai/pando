@@ -5,7 +5,7 @@ FROM golang:1.25-trixie@sha256:2c4c60ef415fbfa5e90300722293bef36c5e63fae17570ce1
 ARG MINIO_COMMIT=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
 RUN CGO_ENABLED=0 GOBIN=/out go install github.com/minio/minio@$MINIO_COMMIT
 
-FROM debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
+FROM debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
 ARG XFSTESTS_REF=v2026.10.15
 ARG XFSTESTS_COMMIT=d07dca72d2455f4ba8c660ad4c008541ccccb707
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
