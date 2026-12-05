@@ -11,6 +11,12 @@
 #   gc: pando-gc@ refuses a store with no env file, reports once on each of two stores, the
 #     branch's and an empty prefix, with a cache of its own for each, deletes nothing, and its
 #     timer runs once enabled for one store.
+#   serve: pando-serve@ runs `pando serve` for a store from /etc/pando/stores, with a cache of
+#     its own, and answers a command on its socket.
+#   volume: pando-volume.service, with the FUSE frontend, makes a volume for `docker volume
+#     create -d pando` on that store; a container mounts it and writes files.
+#   remove: the container goes, the plugin publishes the branch, and `docker volume rm` then
+#     deletes the branch the plugin made.
 # It changes this host's /usr/local and /etc, so it refuses a host where pando is installed.
 # Run as root with the ublk_drv module loaded. PANDO is the pando binary; RESULTS gets the log.
 # The store is MinIO from the kernel test image (tests/kernel), over TLS on 127.0.0.1:9100.
@@ -21,6 +27,8 @@ PANDO=$(readlink -f "${PANDO:?set PANDO to the pando binary}")
 RESULTS=${RESULTS:-${PWD}/kernel-results}
 W=${DATA:-/var/tmp}/pando-systemd
 U=pando-attach@sd.service
+VOL=sdv
+CTR=pando-systemd-volume
 DEV=/dev/ublkb70
 MNT=${W}/mnt
 mkdir -p "${RESULTS}"
@@ -39,7 +47,8 @@ uid=$(id -u)
 [[ ${uid} == 0 ]] || fail "run as root"
 [[ -d /run/systemd/system ]] || fail "systemd is not running"
 [[ -e /dev/ublk-control ]] || fail "no /dev/ublk-control: load ublk_drv"
-units=(/etc/systemd/system/pando-attach@.service /etc/systemd/system/pando-gc@.service /etc/systemd/system/pando-gc@.timer)
+units=(/etc/systemd/system/pando-attach@.service /etc/systemd/system/pando-gc@.service /etc/systemd/system/pando-gc@.timer
+	/etc/systemd/system/pando-serve@.service /etc/systemd/system/pando-volume.service)
 for p in /usr/local/bin/pando /usr/local/lib/pando /etc/pando "${units[@]}"; do
 	[[ ! -e ${p} ]] || fail "${p} exists: this test installs pando and needs a host without it"
 done
@@ -56,15 +65,22 @@ store() {
 }
 
 cleanup() {
-	journalctl -u "${U}" -u "pando-gc@*" --no-pager >"${RESULTS}/systemd-journal.log" 2>&1
+	journalctl -u "${U}" -u "pando-gc@*" -u "pando-serve@*" -u pando-volume.service --no-pager \
+		>"${RESULTS}/systemd-journal.log" 2>&1
+	docker rm -f "${CTR}" >/dev/null 2>&1
+	docker volume rm -f "${VOL}" >/dev/null 2>&1
+	systemctl stop pando-volume.service 2>/dev/null
 	[[ -n ${writer} ]] && kill "${writer}" 2>/dev/null
 	mountpoint -q "${MNT}" && umount -l "${MNT}"
 	systemctl stop "${U}" 2>/dev/null
 	[[ -b ${DEV} ]] && store pando detach --device "${DEV}" --force >/dev/null 2>&1
 	systemctl disable --now pando-gc@other.timer 2>/dev/null
-	systemctl reset-failed "${U}" "pando-gc@*" 2>/dev/null
+	systemctl stop pando-serve@sd.service 2>/dev/null
+	systemctl reset-failed "${U}" "pando-gc@*" "pando-serve@*" pando-volume.service 2>/dev/null
+	grep -o " /var/lib/pando-volume/[^ ]*" /proc/self/mountinfo | sort -r | xargs -r -n1 umount -l 2>/dev/null
 	docker rm -f pando-systemd-minio >/dev/null 2>&1
-	rm -rf /usr/local/bin/pando /usr/local/lib/pando /etc/pando /var/cache/pando-gc "${units[@]}"
+	rm -rf /usr/local/bin/pando /usr/local/lib/pando /etc/pando /var/cache/pando-gc /var/cache/pando-serve \
+		/var/lib/pando-volume "${units[@]}"
 	systemctl daemon-reload
 	rm -rf "${W}"
 }
@@ -259,4 +275,63 @@ systemctl enable --now pando-gc@other.timer >>"${LOG}" 2>&1 || fail "gc: enablin
 [[ $(systemctl is-enabled pando-gc@root.timer 2>/dev/null || true) == disabled ]] || fail "gc: enabling one store's timer enabled another's"
 systemctl disable --now pando-gc@other.timer >>"${LOG}" 2>&1 || fail "gc: disabling the timer failed"
 say "gc: the timer runs for the one store it was enabled for"
+
+(umask 077 && grep -v '^PANDO_ARGS=' /etc/pando/pando.env >/etc/pando/stores/sd.env && echo 'PANDO_REMOTE=s3://' >>/etc/pando/stores/sd.env)
+systemctl start pando-serve@sd.service ||
+	fail "serve: the unit failed: $(journalctl -u pando-serve@sd.service --no-pager -o cat | tail -1 || true)"
+refs=$(/usr/local/bin/pando --socket /run/pando/serve/sd.sock --json refs 2>>"${LOG}")
+grep -q '"branch":"sd"' <<<"${refs}" || fail "serve: refs on its socket did not list branch sd: ${refs}"
+bound=$(cat /var/cache/pando-serve/sd/store || true)
+[[ ${bound} == *"|s3://" ]] || fail "serve: its cache is bound to ${bound}"
+say "serve: pando-serve@ answered on its socket, with a cache of its own"
+
+# ref NAME: the `refs` line of branch NAME from pando-serve@sd, empty when the store has none.
+ref() {
+	/usr/local/bin/pando --socket /run/pando/serve/sd.sock --json refs 2>>"${LOG}" | grep -F "\"branch\":\"$1\"" || true
+}
+
+# in_ctr SCRIPT: runs a shell script in the container that mounts the volume.
+in_ctr() { docker exec "${CTR}" sh -c "$1"; }
+
+printf 'PANDO_VOLUME_ARGS="--frontend fuse"\n' >/etc/pando/volume.env
+systemctl start pando-volume.service ||
+	fail "volume: the unit failed: $(journalctl -u pando-volume.service --no-pager -o cat | tail -1 || true)"
+[[ -S /run/docker/plugins/pando.sock ]] || fail "volume: no plugin socket"
+docker volume create -d pando -o store=sd -o size=$((256 << 20)) "${VOL}" >>"${LOG}" 2>&1 ||
+	fail "volume: docker volume create failed: $(journalctl -u pando-volume.service --no-pager -o cat | tail -1 || true)"
+made=$(ref "${VOL}")
+[[ -n ${made} ]] || fail "volume: the store has no branch ${VOL}"
+docker run -d --name "${CTR}" --network none -v "${VOL}":/w --entrypoint sleep pando-kernel-tests 3600 >>"${LOG}" 2>&1 ||
+	fail "volume: the container did not start: $(journalctl -u pando-volume.service --no-pager -o cat | tail -1 || true)"
+in_ctr 'head -c 8388608 /dev/urandom >/w/a && sha256sum /w/a >/w/a.sum && sync' || fail "volume: a write failed"
+in_ctr 'sha256sum -c /w/a.sum' >>"${LOG}" 2>&1 || fail "volume: /w/a differs from what was written"
+say "volume: a container writes to a FUSE volume of pando-volume.service"
+
+docker rm -f "${CTR}" >>"${LOG}" 2>&1 || fail "remove: docker rm failed"
+root0=$(grep -o '"root":"[^"]*"' <<<"${made}")
+published=
+for _ in $(seq 300); do
+	now=$(ref "${VOL}")
+	if [[ -n ${now} && ${now} != *"${root0}"* ]]; then
+		published=1
+		break
+	fi
+	sleep 1
+done
+[[ -n ${published} ]] || fail "remove: the unmount did not publish branch ${VOL}"
+removed=
+for _ in $(seq 120); do
+	if docker volume rm "${VOL}" >>"${LOG}" 2>&1; then
+		removed=1
+		break
+	fi
+	sleep 1
+done
+[[ -n ${removed} ]] || fail "remove: docker volume rm failed"
+left=$(ref "${VOL}")
+[[ -z ${left} ]] || fail "remove: the branch ${VOL} the plugin made is still in the store"
+say "remove: the unmount published branch ${VOL}, and docker volume rm deleted it"
+
+systemctl stop pando-volume.service || fail "volume: systemctl stop pando-volume failed"
+systemctl stop pando-serve@sd.service || fail "serve: systemctl stop failed"
 say "RESULT pass"

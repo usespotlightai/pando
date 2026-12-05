@@ -8,11 +8,13 @@
 # Each version lives in /usr/local/lib/pando/VERSION. /usr/local/bin/pando is a link to the
 # current one, replaced in one rename: a running daemon keeps the binary it started with, and
 # every process started after the rename runs the new one. Installs the release's systemd
-# units, pando-attach@.service and pando-gc@.service with pando-gc@.timer, which stays off until
-# enabled for a store, and creates /etc/pando/attach and /etc/pando/gc, mode 0700.
-# --restart then restarts each running pando-attach@ unit, one at a time: its daemon drains and
-# the new binary takes its device over. It stops at the first unit that fails to come back, and
-# fails when systemd is not running.
+# units, pando-attach@.service; pando-gc@.service with pando-gc@.timer, which stays off until
+# enabled for a store; and for Docker volumes pando-serve@.service, the host daemon of one store,
+# and pando-volume.service, the volume plugin, which stay off until enabled. It creates
+# /etc/pando/attach, /etc/pando/gc and /etc/pando/stores, mode 0700.
+# --restart then restarts each running pando-attach@ and pando-serve@ unit, one at a time, and
+# then pando-volume.service if it runs: each daemon drains and the new binary takes its devices
+# over. It stops at the first unit that fails to come back, and fails when systemd is not running.
 set -euo pipefail
 usage="usage: install.sh [--from DIR] [--restart] VERSION"
 from=
@@ -87,7 +89,7 @@ if [[ ! -x ${dir}/pando ]]; then
 fi
 
 running=$("${dir}/pando" --version)
-install -d -m 0700 /etc/pando /etc/pando/attach /etc/pando/gc
+install -d -m 0700 /etc/pando /etc/pando/attach /etc/pando/gc /etc/pando/stores
 for f in "${dir}"/*.service "${dir}"/*.timer; do
 	[[ -e ${f} ]] || continue
 	unit=/etc/systemd/system/${f##*/}
@@ -107,7 +109,10 @@ if [[ ! -d /run/systemd/system ]]; then
 fi
 systemctl daemon-reload
 [[ -n ${restart} ]] || exit 0
-units=$(systemctl list-units --type=service --state=active --plain --no-legend 'pando-attach@*' | awk '{print $1}')
+units=$(systemctl list-units --type=service --state=active --plain --no-legend 'pando-attach@*' 'pando-serve@*' | awk '{print $1}')
+if systemctl is-active --quiet pando-volume.service; then
+	units="${units} pando-volume.service"
+fi
 for u in ${units}; do
 	echo "restarting ${u}"
 	if ! systemctl restart "${u}"; then

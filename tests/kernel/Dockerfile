@@ -1,4 +1,4 @@
-# The kernel tests: fio, e2fsprogs, device-mapper tools, xfstests built from a pinned tag with
+# The kernel tests: fio, e2fsprogs, device-mapper tools, Docker for the volume plugin, xfstests built from a pinned tag with
 # the fixes in xfstests-*.patch, and MinIO built from its last source release as the store: the
 # tests write gigabytes, more than the AWS emulator keeps. Build with tests/kernel as the context.
 FROM golang:1.25-trixie@sha256:2c4c60ef415fbfa5e90300722293bef36c5e63fae17570ce18f580af933dbd73 AS minio
@@ -12,7 +12,8 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
 	fio e2fsprogs xfsprogs dmsetup util-linux kmod procps psmisc curl ca-certificates openssl \
 	build-essential autoconf automake libtool pkg-config gettext git \
 	libacl1-dev libattr1-dev libaio-dev uuid-dev liburing-dev xfslibs-dev libgdbm-dev libcap-dev \
-	acl attr bc dump gawk quota xfsdump libcap2-bin keyutils perl python3 file sqlite3 >/dev/null \
+	acl attr bc dump gawk quota xfsdump libcap2-bin keyutils perl python3 file sqlite3 \
+	docker.io docker-cli busybox-static >/dev/null \
 	&& rm -rf /var/lib/apt/lists/*
 RUN for try in 1 2 3 4 5; do \
 		for url in https://kernel.googlesource.com/pub/scm/fs/xfs/xfstests-dev \
@@ -34,7 +35,7 @@ RUN make -s -j"$(nproc)" >/dev/null 2>&1 && make -s install >/dev/null 2>&1 \
 	&& test -x /var/lib/xfstests/check && test -x /var/lib/xfstests/ltp/fsstress \
 	&& test -x /var/lib/xfstests/src/log-writes/replay-log
 WORKDIR /
-RUN useradd -m fsgqa && useradd -m fsgqa2 && useradd 123456-fsgqa && groupadd -f fsgqa
+RUN useradd -m fsgqa && useradd -m fsgqa2 && useradd 123456-fsgqa && groupadd -f fsgqa && groupadd -f docker
 COPY --from=minio /out/minio /usr/local/bin/minio
 COPY . /tests
 ENTRYPOINT ["/tests/run.sh"]

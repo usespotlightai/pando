@@ -1,0 +1,19 @@
+[Unit]
+Description=Pando volumes for Docker: the pando volume driver
+Documentation=https://github.com/usespotlightai/pando/blob/main/docs/hosts.md
+Before=docker.service
+
+[Service]
+Type=notify
+EnvironmentFile=-/etc/pando/volume.env
+UnsetEnvironment=PANDO_SOCKET
+StateDirectory=pando-volume
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/pando volume-plugin $PANDO_VOLUME_ARGS
+Restart=on-failure
+RestartSec=1s
+KillMode=mixed
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=multi-user.target docker.service

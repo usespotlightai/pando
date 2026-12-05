@@ -5,7 +5,9 @@
 //! `grow <bytes>`, answered with `ok <bytes>` or `error <why>`, or `status`, answered with
 //! `ok <device>\t<branch>\t<upload lag in ms>\t<state>\t<generation>\t<bytes not uploaded>\t<cache
 //! bytes>\t<why uploads stopped>`; a daemon of an earlier release answers with the first four
-//! fields only. The daemon of a FUSE mount also
+//! fields only. `publish` publishes what the branch holds while the device keeps serving, and
+//! is answered with `ok` once the store has every write the daemon acknowledged before it, or
+//! with `error <why>`; other requests are answered meanwhile. The daemon of a FUSE mount also
 //! takes `detach` and `detach force`, and answers `ok` once the branch is published.
 //!
 //! On SIGTERM or SIGINT an attach drains: it publishes what the branch holds, for at most
@@ -224,6 +226,17 @@ pub(crate) struct StatusArgs {
     pub(crate) fuse: Option<PathBuf>,
 }
 
+/// Which attached branch `publish` publishes.
+#[derive(Args, Debug)]
+pub(crate) struct PublishArgs {
+    /// The ublk device the branch is served as, /dev/ublkbN.
+    #[arg(long, required_unless_present = "fuse", conflicts_with = "fuse")]
+    pub(crate) device: Option<PathBuf>,
+    /// The FUSE mount directory the branch is served in (`attach --fuse`).
+    #[arg(long)]
+    pub(crate) fuse: Option<PathBuf>,
+}
+
 /// Which attached branch `resize` grows, and to what size.
 #[derive(Args, Debug)]
 pub(crate) struct ResizeArgs {
@@ -239,7 +252,7 @@ pub(crate) struct ResizeArgs {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{attach, check_host, detach, notify, resize, status, supported};
+pub(crate) use linux::{attach, check_host, detach, notify, publish, resize, status, supported};
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn attach(
@@ -281,6 +294,11 @@ pub(crate) async fn status(_: StatusArgs, _: &crate::Out) -> anyhow::Result<()> 
     anyhow::bail!("status needs Linux")
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn publish(_: PublishArgs, _: &crate::Out) -> anyhow::Result<()> {
+    anyhow::bail!("publish needs Linux")
+}
+
 /// Tells a service manager how the daemon stands; systemd's notify protocol exists only on
 /// Linux.
 #[cfg(not(target_os = "linux"))]
@@ -310,7 +328,9 @@ mod linux {
 
     use serde_json::json;
 
-    use super::{AttachArgs, DetachArgs, Ended, Recover, ResizeArgs, Served, StatusArgs, StillPublishing};
+    use super::{
+        AttachArgs, DetachArgs, Ended, PublishArgs, Recover, ResizeArgs, Served, StatusArgs, StillPublishing,
+    };
     use crate::exit::{InUse, Unsupported};
     use crate::{Out, millis};
 
@@ -997,7 +1017,8 @@ mod linux {
 
     /// Answers requests on `l` one at a time until `stop`, or until a `detach` leaves its
     /// connection in `waiting`. A request in progress finishes first, so a grow never stops
-    /// between suspending the device and resuming it.
+    /// between suspending the device and resuming it. A `publish` goes on beside the next
+    /// requests, and every one has finished when this returns, so the attachment is free again.
     async fn serve(
         l: UnixListener,
         att: Arc<Attachment>,
@@ -1007,27 +1028,59 @@ mod linux {
         waiting: Option<Waiting>,
         out: Out,
     ) {
+        let mut publishes = tokio::task::JoinSet::new();
         loop {
             let conn = tokio::select! {
-                _ = stop.wait_for(|s| *s) => return,
+                _ = stop.wait_for(|s| *s) => break,
                 c = l.accept() => c,
             };
             match conn {
                 Ok((c, _)) => match answer(c, &att, &front, &name, waiting.as_ref(), &out).await {
-                    Ok(true) => return,
-                    Ok(false) => {}
+                    Ok(Answered::Detaching) => break,
+                    Ok(Answered::Done) => {}
+                    Ok(Answered::Publish(w)) => {
+                        publishes.spawn(answer_publish(Arc::clone(&att), name.clone(), w, out.clone()));
+                    }
                     Err(e) => out.err(format!("control {name}: {e:#}")),
                 },
                 Err(e) => {
                     let p = front.control_path();
                     out.err(format!("{}: {e}; resize is off", p.display()));
-                    return;
+                    break;
                 }
             }
+            while publishes.try_join_next().is_some() {}
+        }
+        while publishes.join_next().await.is_some() {}
+    }
+
+    /// What became of a request on the control socket.
+    enum Answered {
+        /// It was answered.
+        Done,
+        /// A `detach` of a FUSE mount now waits in `waiting` for the branch to be published.
+        Detaching,
+        /// A `publish` waits for its answer on this connection.
+        Publish(OwnedWriteHalf),
+    }
+
+    /// Publishes what the branch `name` holds and answers the `publish` request on `w`.
+    async fn answer_publish(att: Arc<Attachment>, name: String, mut w: OwnedWriteHalf, out: Out) {
+        let t0 = Instant::now();
+        let reply = match att.drain().await {
+            Ok(()) => {
+                out.line(format!("published {name} on request in {:.1?}", t0.elapsed()));
+                "ok\n".to_owned()
+            }
+            Err(e) => format!("error {}\n", one_line(&format!("{e:#}"))),
+        };
+        drop(att);
+        if let Err(e) = w.write_all(reply.as_bytes()).await {
+            out.err(format!("answer the publish of {name}: {e}"));
         }
     }
 
-    /// Answers one request; `true` when it was a `detach` that now waits in `waiting`.
+    /// Answers one request, or leaves it to the caller as [`Answered`] says.
     async fn answer(
         conn: UnixStream,
         att: &Attachment,
@@ -1035,7 +1088,7 @@ mod linux {
         name: &str,
         waiting: Option<&Waiting>,
         out: &Out,
-    ) -> Result<bool> {
+    ) -> Result<Answered> {
         let (r, mut w) = conn.into_split();
         let mut line = String::new();
         tokio::time::timeout(REQUEST_WAIT, BufReader::new(r).read_line(&mut line))
@@ -1054,7 +1107,7 @@ mod linux {
                     Ok(()) => {
                         out.line(format!("detaching {name}: publishing it"));
                         *waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(w);
-                        return Ok(true);
+                        return Ok(Answered::Detaching);
                     }
                     Err(e) => format!("error {}\n", one_line(&format!("{e:#}"))),
                 }
@@ -1063,10 +1116,11 @@ mod linux {
                 "error detach a ublk device with `detach --device`\n".to_owned()
             }
             (Ok(Request::Status), ..) => status_reply(att, front, name).await,
+            (Ok(Request::Publish), ..) => return Ok(Answered::Publish(w)),
             (Err(e), ..) => format!("error {}\n", one_line(&format!("{e:#}"))),
         };
         w.write_all(reply.as_bytes()).await?;
-        Ok(false)
+        Ok(Answered::Done)
     }
 
     /// The answer to a `status` request: what `front` serves, branch `name`, its upload lag in
@@ -1184,6 +1238,7 @@ mod linux {
         Grow(u64),
         Detach { force: bool },
         Status,
+        Publish,
     }
 
     fn parse_request(line: &str) -> Result<Request> {
@@ -1192,6 +1247,7 @@ mod linux {
             Some(("detach", "force")) => Ok(Request::Detach { force: true }),
             None if line.trim_end() == "detach" => Ok(Request::Detach { force: false }),
             None if line.trim_end() == "status" => Ok(Request::Status),
+            None if line.trim_end() == "publish" => Ok(Request::Publish),
             _ => bail!("unknown request {:?}", line.trim_end()),
         }
     }
@@ -1254,6 +1310,46 @@ mod linux {
             Some(("error", why)) => bail!("resize {}: {why}", served.display()),
             _ => bail!(
                 "resize {}: the daemon answered {:?}",
+                served.display(),
+                line.trim_end()
+            ),
+        }
+    }
+
+    /// Asks the daemon that serves `a.device`, or the FUSE mount `a.fuse`, to publish what its
+    /// branch holds; returns once the store has every write the daemon acknowledged before the
+    /// request.
+    pub(crate) async fn publish(a: PublishArgs, out: &Out) -> Result<()> {
+        let t0 = Instant::now();
+        let (p, served) = socket_of(a.device.as_deref(), a.fuse.as_deref())?;
+        let conn = UnixStream::connect(&p).await.with_context(|| {
+            format!(
+                "connect to the daemon of {} at {}; is it attached?",
+                served.display(),
+                p.display()
+            )
+        })?;
+        let (rd, mut w) = conn.into_split();
+        w.write_all(b"publish\n").await?;
+        w.shutdown().await?;
+        let mut line = String::new();
+        let n = BufReader::new(rd).read_line(&mut line).await?;
+        match line.trim_end().split_once(' ') {
+            _ if n == 0 => bail!("the daemon of {} ended without answering", served.display()),
+            None if line.trim_end() == "ok" => {
+                let mut e = json!({"event": "published", "took_ms": millis(t0.elapsed())});
+                if let Some(d) = &a.device {
+                    e["device"] = json!(d);
+                }
+                if let Some(f) = &a.fuse {
+                    e["fuse"] = json!(f);
+                }
+                out.result(format!("published {}", served.display()), e);
+                Ok(())
+            }
+            Some(("error", why)) => bail!("publish {}: {why}", served.display()),
+            _ => bail!(
+                "publish {}: the daemon answered {:?}",
                 served.display(),
                 line.trim_end()
             ),
@@ -1747,6 +1843,8 @@ mod linux {
                 Request::Detach { force: true }
             );
             assert_eq!(parse_request("status\n").unwrap(), Request::Status);
+            assert_eq!(parse_request("publish\n").unwrap(), Request::Publish);
+            assert!(parse_request("publish now\n").is_err());
             assert!(parse_request("status all\n").is_err());
             assert!(parse_request("detach now\n").is_err());
             assert!(parse_request("grow\n").is_err());
