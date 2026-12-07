@@ -59,6 +59,26 @@ impl Out {
         Out { to: None, json }
     }
 
+    /// An output whose lines a test reads from the returned receiver, each with whether it went
+    /// to standard error.
+    #[cfg(test)]
+    pub(crate) fn captured() -> (Out, mpsc::UnboundedReceiver<(bool, String)>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (lines, read) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some((to, s)) = rx.recv().await {
+                let _ = lines.send((to == Stream::Err, s));
+            }
+        });
+        (
+            Out {
+                to: Some(tx),
+                json: false,
+            },
+            read,
+        )
+    }
+
     /// Whether the command runs as its own process, writing to its standard output and error.
     pub(crate) fn is_stdio(&self) -> bool {
         self.to.is_none()
@@ -181,6 +201,8 @@ fn bind_in(private: &Path, socket: &Path) -> Result<UnixListener> {
     Ok(l)
 }
 
+/// Runs the request on `c` and writes its output to the client. An attach goes on once its
+/// client has gone, and its lines for standard error then go to this daemon's own.
 async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
     let (r, mut w) = c.into_split();
     let mut r = BufReader::new(r);
@@ -241,6 +263,9 @@ async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
                     if !keep {
                         job.abort();
                     }
+                }
+                if gone && to == Stream::Err {
+                    eprintln!("{s}");
                 }
             }
             n = r.read(&mut probe), if !gone => {

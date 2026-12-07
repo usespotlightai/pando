@@ -708,10 +708,13 @@ mod linux {
     }
 
     /// Reports when the uploads of branch `name` fall more than [`LAGGING`] behind its flushes,
-    /// as they do while the store is unreachable, and when they catch up, and when the cache's
-    /// disk fills and has room again; returns once the uploads stop for good.
+    /// as they do while the store is unreachable, and when they catch up; when upload passes
+    /// fail, at the first failure and each time the failures in a row double, and when a pass
+    /// succeeds again; and when the cache's disk fills and has room again. Returns once the
+    /// uploads stop for good.
     async fn watch_lag(v: &Volume, name: &str, out: &Out) {
         let (mut lagging, mut full) = (false, false);
+        let (mut run, mut told) = (0, 0);
         loop {
             tokio::select! {
                 e = v.upload_stopped() => {
@@ -726,6 +729,25 @@ mod linux {
                     return;
                 }
                 () = tokio::time::sleep(LAG_CHECK) => {}
+            }
+            let failures = v.upload_failures();
+            let ended = told > 0 && failures.as_ref().is_none_or(|f| f.run != run);
+            if ended {
+                out.line(format!(
+                    "an upload pass of {name} succeeded after {told} or more failed"
+                ));
+                told = 0;
+            }
+            if let Some(f) = failures
+                && (f.run != run || f.passes >= told * 2)
+            {
+                let (n, why) = (f.passes, &f.last);
+                out.err(if n == 1 {
+                    format!("an upload pass of {name} failed, and is retried: {why}")
+                } else {
+                    format!("{n} upload passes of {name} failed in a row, and are retried; the last failed with: {why}")
+                });
+                (run, told) = (f.run, n);
             }
             let lag = v.upload_lag();
             let was = (lagging, full);
@@ -1869,6 +1891,46 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test(start_paused = true)]
+        async fn failed_upload_passes_are_reported_and_so_is_the_pass_after_them() {
+            use pando_engine::sim::{self, Fault, StoreOp};
+            let (ports, store, _) = sim::ports(1);
+            Volume::create(&ports, "main", 64 << 20).await.unwrap();
+            let cache = Arc::new(Cache::open(&ports, Path::new("/a")).await.unwrap());
+            let v = Arc::new(
+                Volume::open(&ports, cache, Path::new("/a"), "main")
+                    .await
+                    .unwrap(),
+            );
+            let (out, mut lines) = Out::captured();
+            let watching = tokio::spawn({
+                let v = Arc::clone(&v);
+                async move { watch_lag(&v, "main", &out).await }
+            });
+            v.write_at(&vec![7; 300_000], 0).await.unwrap();
+            for _ in 0..12 {
+                store.inject(Fault {
+                    op: StoreOp::Create,
+                    applied: false,
+                    permanent: false,
+                });
+            }
+            v.checkpoint().await.unwrap();
+            tokio::time::sleep(LAG_CHECK * 2).await;
+            watching.abort();
+            let mut told = Vec::new();
+            while let Ok(line) = lines.try_recv() {
+                told.push(line);
+            }
+            let first = told
+                .iter()
+                .position(|(err, l)| *err && l.contains("of main failed") && l.contains("retried"));
+            let after = told
+                .iter()
+                .position(|(err, l)| !*err && l.starts_with("an upload pass of main succeeded after "));
+            assert!(matches!((first, after), (Some(f), Some(a)) if f < a), "{told:?}");
+        }
 
         #[test]
         fn status_reads_the_reply_of_this_release_and_of_earlier_ones() {
