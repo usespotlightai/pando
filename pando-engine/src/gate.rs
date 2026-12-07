@@ -55,6 +55,11 @@ impl Gate {
         }
     }
 
+    /// Whether someone waits on the work now.
+    pub(crate) fn hurried(&self) -> bool {
+        self.lock().waiters > 0
+    }
+
     /// Admits [`HURRY_PARALLEL`] at once until the returned value is dropped.
     pub(crate) fn hurry(&self) -> Hurry<'_> {
         self.lock().waiters += 1;

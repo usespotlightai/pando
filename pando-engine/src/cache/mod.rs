@@ -216,6 +216,12 @@ impl Cache {
         &self.remote
     }
 
+    /// How many segment uploads to the store the volumes on this cache run at once now. The
+    /// bound grows while uploads finish quickly and halves when one is slow or fails.
+    pub fn uploads_at_once(&self) -> usize {
+        self.remote.uplink().limit()
+    }
+
     /// A whole object from this host, or `None`.
     pub(crate) async fn local(&self, h: &Hash) -> Result<Option<Bytes>> {
         match self.log.get(h).await {

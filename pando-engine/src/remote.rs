@@ -10,6 +10,7 @@ use bytes::Bytes;
 use pando_format::{BranchId, Checkpoint, Hash, Recording, Ref, SegId, SegmentIndex, keys, u64_from};
 
 use crate::ports::{Rng, Store, StoreError, Version};
+use crate::uplink::Uplink;
 use crate::{Error, Result};
 
 /// Counts of the store requests one [`Remote`] made since it was opened.
@@ -46,6 +47,7 @@ pub(crate) struct ChangeListInfo {
 pub(crate) struct Remote {
     store: Arc<dyn Store>,
     stats: Arc<RemoteStats>,
+    uplink: Arc<Uplink>,
 }
 
 impl Remote {
@@ -53,7 +55,13 @@ impl Remote {
         Remote {
             store,
             stats: Arc::default(),
+            uplink: Arc::default(),
         }
+    }
+
+    /// The segment uploads of this store that run at once, shared by every clone.
+    pub(crate) fn uplink(&self) -> &Arc<Uplink> {
+        &self.uplink
     }
 
     pub(crate) fn stats(&self) -> &RemoteStats {

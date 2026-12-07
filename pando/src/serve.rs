@@ -35,6 +35,11 @@ use crate::{Cli, Command, Drained, Host};
 
 /// How long a daemon told twice to stop still waits for its attaches to commit their writes.
 const LAST_WAIT: Duration = Duration::from_secs(10);
+/// How often the daemon tells how many segment uploads it runs at once, when that changed.
+const UPLOADS_EVERY: Duration = Duration::from_secs(60);
+/// How long the daemon waits after an accept failed, as one does when it has no file
+/// descriptor left, before it accepts again.
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 /// Arguments a request may carry, and bytes per argument.
 const MAX_ARGS: usize = 256;
 const MAX_ARG: usize = 64 << 10;
@@ -138,9 +143,28 @@ pub(crate) async fn serve(host: Arc<Host>, socket: &Path) -> Result<()> {
     let mut signals = Signals::new()?;
     eprintln!("serving on {}", socket.display());
     crate::device::notify("READY=1");
+    let mut told = None;
+    let mut every = tokio::time::interval(UPLOADS_EVERY);
     loop {
         let (c, _) = tokio::select! {
-            r = l.accept() => r.with_context(|| format!("accept on {}", socket.display()))?,
+            r = l.accept() => match r {
+                Ok(c) => c,
+                Err(e) if passes(&e) => {
+                    eprintln!("accept on {}: {e}; accepting again in {ACCEPT_RETRY:?}", socket.display());
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
+                Err(e) => return Err(e).with_context(|| format!("accept on {}", socket.display())),
+            },
+            _ = every.tick() => {
+                if let Some(n) = host.opened_cache().map(|c| c.uploads_at_once())
+                    && told != Some(n)
+                {
+                    told = Some(n);
+                    eprintln!("segment uploads at once: {n}");
+                }
+                continue;
+            }
             () = signals.next() => break,
         };
         let host = Arc::clone(&host);
@@ -161,6 +185,22 @@ pub(crate) async fn serve(host: Arc<Host>, socket: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether an accept that failed with `e` may pass once the daemon closes files or frees
+/// memory, or the client that went away is gone.
+fn passes(e: &std::io::Error) -> bool {
+    use rustix::io::Errno;
+    Errno::from_io_error(e).is_some_and(|n| {
+        [
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOBUFS,
+            Errno::NOMEM,
+            Errno::CONNABORTED,
+        ]
+        .contains(&n)
+    })
 }
 
 /// Binds `socket`, usable only by this user from the start, unless a live daemon serves it
@@ -202,7 +242,7 @@ fn bind_in(private: &Path, socket: &Path) -> Result<UnixListener> {
 }
 
 /// Runs the request on `c` and writes its output to the client. An attach goes on once its
-/// client has gone, and its lines for standard error then go to this daemon's own.
+/// client has gone, and its lines then go to this daemon's own standard output and error.
 async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
     let (r, mut w) = c.into_split();
     let mut r = BufReader::new(r);
@@ -264,8 +304,11 @@ async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
                         job.abort();
                     }
                 }
-                if gone && to == Stream::Err {
-                    eprintln!("{s}");
+                if gone {
+                    match to {
+                        Stream::Out => println!("{s}"),
+                        Stream::Err => eprintln!("{s}"),
+                    }
                 }
             }
             n = r.read(&mut probe), if !gone => {

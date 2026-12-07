@@ -17,11 +17,13 @@ use crate::dedup::{Dedup, Prepared, PreparedChunks, prepare};
 use crate::gate::Gate;
 use crate::ports::{Cpu, CpuClass};
 use crate::remote::Remote;
+use crate::uplink::Urgency;
 use crate::{Error, Result};
 
 /// A segment goes up once its frames are estimated to compress to this many bytes.
 pub(crate) const SEG_MAX: usize = 8 << 20;
-/// Segment PUTs in flight at once.
+/// Segments of one packer built and not yet stored at once; the host's [`crate::uplink`]
+/// bounds how many of them upload.
 const PUTS_IN_FLIGHT: usize = 8;
 
 /// What one upload appended and sent to the store.
@@ -101,6 +103,7 @@ pub(crate) struct Packer {
     z_out: Arc<AtomicU64>,
     puts: JoinSet<(SegId, Result<u64>)>,
     slots: Arc<Semaphore>,
+    turn: Arc<tokio::sync::Mutex<()>>,
     stats: PackStats,
     preparer: Preparer,
     learner: Option<Arc<Learner>>,
@@ -134,6 +137,7 @@ impl Packer {
             z_out: Arc::default(),
             puts: JoinSet::new(),
             slots: Arc::new(Semaphore::new(PUTS_IN_FLIGHT)),
+            turn: Arc::default(),
             stats: PackStats::default(),
             preparer: Preparer::default(),
             learner: None,
@@ -394,11 +398,14 @@ impl Packer {
         self.seg_raw = 0;
         self.frame_no = 0;
         self.stats.segments += 1;
-        let slot = Arc::clone(&self.slots).acquire_owned().await;
+        let gate = self.preparer.gate.clone();
+        let urgent: Urgency = Arc::new(move || gate.as_ref().is_some_and(|g| g.hurried()));
+        let held = Arc::clone(&self.slots).acquire_owned().await;
         let remote = self.remote.clone();
+        let turn = Arc::clone(&self.turn);
         self.puts.spawn(async move {
             let put = async move {
-                let _slot = slot.map_err(|_| Error::Cancelled)?;
+                let _held = held.map_err(|_| Error::Cancelled)?;
                 let mut data = Vec::new();
                 let mut index = Vec::with_capacity(frames.len());
                 for f in frames {
@@ -409,12 +416,16 @@ impl Packer {
                     index.push((off, len));
                     data.extend_from_slice(&z);
                 }
-                let n = u64_from(data.len());
+                let n = data.len();
                 let idx = SegmentIndex { frames: index, deps }.encode();
-                remote
-                    .put_segment(id, Bytes::from(data), Bytes::from(idx))
-                    .await?;
-                Ok(n)
+                let slot = {
+                    let _turn = turn.lock().await;
+                    remote.uplink().enter(urgent).await
+                };
+                let put = remote.put_segment(id, Bytes::from(data), Bytes::from(idx)).await;
+                slot.done(n, matches!(put, Ok(()) | Err(Error::SegmentExists(_))));
+                put?;
+                Ok(u64_from(n))
             };
             (id, put.await)
         });

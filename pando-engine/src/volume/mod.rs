@@ -2277,6 +2277,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_goes_before_the_backlogs_of_other_branches_on_the_host() {
+        let (ports, store, _) = sim::ports(5);
+        let c = host(&ports, "/a").await;
+        let mut busy = Vec::new();
+        for n in 0..9u8 {
+            let name = format!("busy{n}");
+            branch(&ports, &name).await;
+            let v = Volume::open(&ports, Arc::clone(&c), Path::new("/a"), &name)
+                .await
+                .unwrap();
+            busy.push(v);
+        }
+        branch(&ports, "main").await;
+        let main = Volume::open(&ports, Arc::clone(&c), Path::new("/a"), "main")
+            .await
+            .unwrap();
+        store.set_latency_under(pando_format::keys::SEGMENTS, Duration::from_secs(10));
+        store.set_answering(false);
+        for (n, v) in (0u64..).zip(&busy) {
+            v.write_at(&noise(n, 3 * SEG_MAX), 0).await.unwrap();
+            v.flush().await.unwrap();
+        }
+        tokio::time::sleep(UPLOAD_EVERY + Duration::from_secs(60)).await;
+        main.write_at(&noise(99, SEG_MAX / 2), 0).await.unwrap();
+        let checkpoint = tokio::spawn(async move {
+            main.checkpoint().await.unwrap();
+            main
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let t0 = Instant::now();
+        store.set_answering(true);
+        let main = checkpoint.await.unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(25),
+            "the checkpoint of main took {:?}: its segment waited behind those of the busy branches",
+            t0.elapsed()
+        );
+        for v in &busy {
+            v.checkpoint().await.unwrap();
+            v.close().await;
+        }
+        main.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_write_after_a_failed_pass_survives_a_crash_and_gc_of_its_segments() {
         let (ports, store, _) = sim::ports(5);
         branch(&ports, "main").await;

@@ -38,6 +38,7 @@ mod remote;
 pub mod sim;
 pub mod store_format;
 mod tree;
+mod uplink;
 mod volume;
 
 pub use attach::{AttachOptions, Attachment, FinishReport, SnapshotCounts, WarmReport};
