@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::http::{Answer, Request};
+use super::http::{Answer, Caller, Request};
 use crate::exit::Failure;
 
 /// A volume as Docker's `Get` and `List` report it.
@@ -27,18 +27,29 @@ pub(crate) struct Info {
     pub(crate) status: Value,
 }
 
-/// What the plugin does for each call.
+/// What the plugin does for each call. A call given its [`Caller`] stops waiting once the
+/// caller has left, and then changes nothing the caller would have to undo.
 pub(crate) trait Driver: Send + Sync + 'static {
-    fn create(&self, name: &str, opts: &BTreeMap<String, String>) -> impl Future<Output = Result<()>> + Send;
+    fn create(
+        &self,
+        name: &str,
+        opts: &BTreeMap<String, String>,
+        caller: &Caller,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn remove(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
-    /// Mounts the volume for the caller `id` and returns where.
-    fn mount(&self, name: &str, id: &str) -> impl Future<Output = Result<PathBuf>> + Send;
+    /// Mounts the volume for the mount `id` and returns where.
+    fn mount(&self, name: &str, id: &str, caller: &Caller) -> impl Future<Output = Result<PathBuf>> + Send;
     fn unmount(&self, name: &str, id: &str) -> impl Future<Output = Result<()>> + Send;
     /// The volume as last recorded, without waiting for a call in progress.
     fn get(&self, name: &str) -> Result<Info>;
     fn list(&self) -> Result<Vec<Info>>;
     /// Takes checkpoint `checkpoint` of the volume; the `checkpointed` event.
-    fn checkpoint(&self, volume: &str, checkpoint: &str) -> impl Future<Output = Result<Value>> + Send;
+    fn checkpoint(
+        &self,
+        volume: &str,
+        checkpoint: &str,
+        caller: &Caller,
+    ) -> impl Future<Output = Result<Value>> + Send;
     /// The `deleted-checkpoint` event.
     fn delete_checkpoint(&self, store: &str, checkpoint: &str) -> impl Future<Output = Result<Value>> + Send;
     /// One `checkpoint` event per checkpoint of the store.
@@ -91,14 +102,14 @@ fn info(i: &Info) -> Value {
 }
 
 /// Answers one call of Docker's volume plugin API.
-pub(crate) async fn docker<D: Driver>(d: &D, req: Request) -> Answer {
+pub(crate) async fn docker<D: Driver>(d: &D, req: Request, caller: &Caller) -> Answer {
     let r: Result<Value> = async {
         Ok(match req.path.as_str() {
             "/Plugin.Activate" => json!({"Implements": ["VolumeDriver"]}),
             "/VolumeDriver.Capabilities" => json!({"Capabilities": {"Scope": "local"}}),
             "/VolumeDriver.Create" => {
                 let b: Named = body(&req)?;
-                d.create(&b.name, &b.opts.unwrap_or_default()).await?;
+                d.create(&b.name, &b.opts.unwrap_or_default(), caller).await?;
                 json!({"Err": ""})
             }
             "/VolumeDriver.Remove" => {
@@ -108,7 +119,7 @@ pub(crate) async fn docker<D: Driver>(d: &D, req: Request) -> Answer {
             }
             "/VolumeDriver.Mount" => {
                 let b: Named = body(&req)?;
-                let p = d.mount(&b.name, &b.id).await?;
+                let p = d.mount(&b.name, &b.id, caller).await?;
                 json!({"Mountpoint": p, "Err": ""})
             }
             "/VolumeDriver.Unmount" => {
@@ -147,7 +158,7 @@ pub(crate) async fn docker<D: Driver>(d: &D, req: Request) -> Answer {
 }
 
 /// Answers one call on the control socket.
-pub(crate) async fn control<D: Driver>(d: &D, req: Request) -> Answer {
+pub(crate) async fn control<D: Driver>(d: &D, req: Request, caller: &Caller) -> Answer {
     let r: Result<Vec<Value>> = async {
         let b: CheckpointCall = body(&req)?;
         let need = |what: &str, v: &str| {
@@ -161,7 +172,7 @@ pub(crate) async fn control<D: Driver>(d: &D, req: Request) -> Answer {
             "/Pando.Checkpoint" => {
                 need("Volume", &b.volume)?;
                 need("Checkpoint", &b.checkpoint)?;
-                vec![d.checkpoint(&b.volume, &b.checkpoint).await?]
+                vec![d.checkpoint(&b.volume, &b.checkpoint, caller).await?]
             }
             "/Pando.DeleteCheckpoint" => {
                 need("Store", &b.store)?;
@@ -214,7 +225,12 @@ mod tests {
     }
 
     impl Driver for Fake {
-        fn create(&self, name: &str, opts: &BTreeMap<String, String>) -> impl Future<Output = Result<()>> {
+        fn create(
+            &self,
+            name: &str,
+            opts: &BTreeMap<String, String>,
+            _: &Caller,
+        ) -> impl Future<Output = Result<()>> {
             self.called(format!("create {name} {opts:?}"));
             let r = if name == "bad" {
                 Err(anyhow::anyhow!("no store named"))
@@ -229,7 +245,7 @@ mod tests {
             self.volumes.lock().unwrap().remove(name);
             std::future::ready(Ok(()))
         }
-        fn mount(&self, name: &str, id: &str) -> impl Future<Output = Result<PathBuf>> {
+        fn mount(&self, name: &str, id: &str, _: &Caller) -> impl Future<Output = Result<PathBuf>> {
             self.called(format!("mount {name} {id}"));
             let p = PathBuf::from(format!("/m/{name}"));
             self.volumes.lock().unwrap().insert(name.into(), Some(p.clone()));
@@ -265,7 +281,12 @@ mod tests {
                 })
                 .collect())
         }
-        fn checkpoint(&self, volume: &str, checkpoint: &str) -> impl Future<Output = Result<Value>> {
+        fn checkpoint(
+            &self,
+            volume: &str,
+            checkpoint: &str,
+            _: &Caller,
+        ) -> impl Future<Output = Result<Value>> {
             self.called(format!("checkpoint {volume} {checkpoint}"));
             std::future::ready(Ok(
                 json!({"event": "checkpointed", "checkpoint": checkpoint, "volume": volume}),
@@ -291,7 +312,7 @@ mod tests {
     }
 
     async fn call(d: &Fake, path: &str, body: &str) -> (u16, Value) {
-        let a = docker(d, req(path, body)).await;
+        let a = docker(d, req(path, body), &Caller::new().1).await;
         (a.status, serde_json::from_slice(&a.body).unwrap())
     }
 
@@ -372,9 +393,11 @@ mod tests {
     #[tokio::test]
     async fn the_control_socket_answers_with_events() {
         let d = Fake::default();
+        let (_, c) = Caller::new();
         let a = control(
             &d,
             req("/Pando.Checkpoint", r#"{"Volume":"v1","Checkpoint":"c1"}"#),
+            &c,
         )
         .await;
         assert_eq!(a.status, 200);
@@ -382,11 +405,12 @@ mod tests {
             String::from_utf8(a.body).unwrap(),
             "{\"checkpoint\":\"c1\",\"event\":\"checkpointed\",\"volume\":\"v1\"}\n"
         );
-        let a = control(&d, req("/Pando.Checkpoints", r#"{"Store":"eu"}"#)).await;
+        let a = control(&d, req("/Pando.Checkpoints", r#"{"Store":"eu"}"#), &c).await;
         assert_eq!(String::from_utf8(a.body).unwrap().lines().count(), 2);
         let a = control(
             &d,
             req("/Pando.DeleteCheckpoint", r#"{"Store":"eu","Checkpoint":"c1"}"#),
+            &c,
         )
         .await;
         assert_eq!(a.status, 500);
@@ -395,9 +419,9 @@ mod tests {
             (e["event"].as_str(), e["code"].as_u64()),
             (Some("error"), Some(3))
         );
-        let a = control(&d, req("/Pando.Checkpoint", r#"{"Volume":"v1"}"#)).await;
+        let a = control(&d, req("/Pando.Checkpoint", r#"{"Volume":"v1"}"#), &c).await;
         assert_eq!(a.status, 500);
-        let a = control(&d, req("/VolumeDriver.Remove", r#"{"Name":"v1"}"#)).await;
+        let a = control(&d, req("/VolumeDriver.Remove", r#"{"Name":"v1"}"#), &c).await;
         assert_eq!(a.status, 500, "Docker's calls are not on the control socket");
         assert_eq!(d.calls.lock().unwrap().len(), 2);
     }
