@@ -39,6 +39,7 @@ bytes.workspace = true
 object_store.workspace = true
 pando-engine = { workspace = true, features = ["sim"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

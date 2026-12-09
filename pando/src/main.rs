@@ -457,6 +457,11 @@ impl Host {
         Ok(())
     }
 
+    /// The cache, if a command opened it already.
+    fn opened_cache(&self) -> Option<&Arc<Cache>> {
+        self.cache.get()
+    }
+
     async fn cache(&self) -> Result<Arc<Cache>> {
         let c = self
             .cache

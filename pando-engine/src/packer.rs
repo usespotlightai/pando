@@ -1,6 +1,6 @@
 //! The packer: objects into frames, frames into segments, segments into the store.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -17,11 +17,13 @@ use crate::dedup::{Dedup, Prepared, PreparedChunks, prepare};
 use crate::gate::Gate;
 use crate::ports::{Cpu, CpuClass};
 use crate::remote::Remote;
+use crate::uplink::Urgency;
 use crate::{Error, Result};
 
 /// A segment goes up once its frames are estimated to compress to this many bytes.
 pub(crate) const SEG_MAX: usize = 8 << 20;
-/// Segment PUTs in flight at once.
+/// Segments of one packer built and not yet stored at once; the host's [`crate::uplink`]
+/// bounds how many of them upload.
 const PUTS_IN_FLIGHT: usize = 8;
 
 /// What one upload appended and sent to the store.
@@ -85,9 +87,13 @@ pub(crate) struct Packer {
     writer: Arc<Writer>,
     seg_max: usize,
     stored: Option<(Arc<Cache>, u64)>,
+    unpublished: Arc<HashMap<Hash, Loc>>,
+    reused: parking_lot::Mutex<HashMap<Hash, Loc>>,
     added: HashMap<Hash, Loc>,
     keys: HashMap<Hash, BlockKeys>,
     deps: BTreeSet<SegId>,
+    shipped: BTreeMap<SegId, Vec<SegId>>,
+    landed: BTreeSet<SegId>,
     seg_id: SegId,
     seg: Vec<Compressed>,
     seg_raw: usize,
@@ -95,8 +101,9 @@ pub(crate) struct Packer {
     frame: FrameBuilder,
     z_in: Arc<AtomicU64>,
     z_out: Arc<AtomicU64>,
-    puts: JoinSet<Result<u64>>,
+    puts: JoinSet<(SegId, Result<u64>)>,
     slots: Arc<Semaphore>,
+    turn: Arc<tokio::sync::Mutex<()>>,
     stats: PackStats,
     preparer: Preparer,
     learner: Option<Arc<Learner>>,
@@ -114,9 +121,13 @@ impl Packer {
             writer,
             seg_max,
             stored: None,
+            unpublished: Arc::default(),
+            reused: parking_lot::Mutex::default(),
             added: HashMap::new(),
             keys: HashMap::new(),
             deps: BTreeSet::new(),
+            shipped: BTreeMap::new(),
+            landed: BTreeSet::new(),
             seg_id,
             seg: Vec::new(),
             seg_raw: 0,
@@ -126,6 +137,7 @@ impl Packer {
             z_out: Arc::default(),
             puts: JoinSet::new(),
             slots: Arc::new(Semaphore::new(PUTS_IN_FLIGHT)),
+            turn: Arc::default(),
             stats: PackStats::default(),
             preparer: Preparer::default(),
             learner: None,
@@ -157,6 +169,13 @@ impl Packer {
         self
     }
 
+    /// Lets the objects of `unpublished`, which the store holds where it says, go up again only
+    /// as their locations.
+    pub(crate) fn with_unpublished(mut self, unpublished: Arc<HashMap<Hash, Loc>>) -> Packer {
+        self.unpublished = unpublished;
+        self
+    }
+
     /// Lets at most as many chunks be prepared at once as `gate` admits.
     pub(crate) fn with_gate(mut self, gate: Arc<Gate>) -> Packer {
         self.preparer.gate = Some(gate);
@@ -184,15 +203,55 @@ impl Packer {
     }
 
     pub(crate) fn lookup(&self, h: &Hash) -> Option<Loc> {
-        self.added.get(h).copied().or_else(|| {
-            let (c, uploads) = self.stored.as_ref()?;
-            c.stored(h, *uploads)
-        })
+        if let Some(l) = self.added.get(h) {
+            return Some(*l);
+        }
+        if let Some(l) = self.unpublished.get(h) {
+            self.reused.lock().insert(*h, *l);
+            return Some(*l);
+        }
+        self.stored
+            .as_ref()
+            .and_then(|(c, uploads)| c.stored(h, *uploads))
+    }
+
+    /// The objects of earlier uploads that did not publish which this upload refers to: once
+    /// it publishes, its root reaches them.
+    pub(crate) fn reused(&self) -> HashMap<Hash, Loc> {
+        self.reused.lock().clone()
     }
 
     /// The objects this packer appended, with their locations.
     pub(crate) fn added(&self) -> &HashMap<Hash, Loc> {
         &self.added
+    }
+
+    /// The objects in this packer's segments that the store holds, each in a segment that
+    /// reads no segment of this packer the store lacks. Once the upload did not publish, they are
+    /// the part of it a later one of the same writer need not send again.
+    pub(crate) fn landed(&self) -> HashMap<Hash, Loc> {
+        let mut sound = BTreeSet::new();
+        loop {
+            let before = sound.len();
+            for (id, deps) in &self.shipped {
+                if self.landed.contains(id)
+                    && !sound.contains(id)
+                    && deps
+                        .iter()
+                        .all(|d| !self.shipped.contains_key(d) || sound.contains(d))
+                {
+                    sound.insert(*id);
+                }
+            }
+            if sound.len() == before {
+                break;
+            }
+        }
+        self.added
+            .iter()
+            .filter(|(_, l)| sound.contains(&l.seg))
+            .map(|(h, l)| (*h, *l))
+            .collect()
     }
 
     /// The block keys of the full chunks appended, for the change list.
@@ -335,29 +394,40 @@ impl Packer {
         let id = std::mem::replace(&mut self.seg_id, self.writer.next_seg_id());
         let frames = std::mem::take(&mut self.seg);
         let deps: Vec<SegId> = std::mem::take(&mut self.deps).into_iter().collect();
+        self.shipped.insert(id, deps.clone());
         self.seg_raw = 0;
         self.frame_no = 0;
         self.stats.segments += 1;
-        let slot = Arc::clone(&self.slots).acquire_owned().await;
+        let gate = self.preparer.gate.clone();
+        let urgent: Urgency = Arc::new(move || gate.as_ref().is_some_and(|g| g.hurried()));
+        let held = Arc::clone(&self.slots).acquire_owned().await;
         let remote = self.remote.clone();
+        let turn = Arc::clone(&self.turn);
         self.puts.spawn(async move {
-            let _slot = slot.map_err(|_| Error::Cancelled)?;
-            let mut data = Vec::new();
-            let mut index = Vec::with_capacity(frames.len());
-            for f in frames {
-                let z = f.await.map_err(|_| Error::Cancelled)??;
-                let too_big = || Error::Corrupt(format!("segment {id} passes 4 GiB"));
-                let off = u32::try_from(data.len()).map_err(|_| too_big())?;
-                let len = u32::try_from(z.len()).map_err(|_| too_big())?;
-                index.push((off, len));
-                data.extend_from_slice(&z);
-            }
-            let n = u64_from(data.len());
-            let idx = SegmentIndex { frames: index, deps }.encode();
-            remote
-                .put_segment(id, Bytes::from(data), Bytes::from(idx))
-                .await?;
-            Ok(n)
+            let put = async move {
+                let _held = held.map_err(|_| Error::Cancelled)?;
+                let mut data = Vec::new();
+                let mut index = Vec::with_capacity(frames.len());
+                for f in frames {
+                    let z = f.await.map_err(|_| Error::Cancelled)??;
+                    let too_big = || Error::Corrupt(format!("segment {id} passes 4 GiB"));
+                    let off = u32::try_from(data.len()).map_err(|_| too_big())?;
+                    let len = u32::try_from(z.len()).map_err(|_| too_big())?;
+                    index.push((off, len));
+                    data.extend_from_slice(&z);
+                }
+                let n = data.len();
+                let idx = SegmentIndex { frames: index, deps }.encode();
+                let slot = {
+                    let _turn = turn.lock().await;
+                    remote.uplink().enter(urgent).await
+                };
+                let put = remote.put_segment(id, Bytes::from(data), Bytes::from(idx)).await;
+                slot.done(n, matches!(put, Ok(()) | Err(Error::SegmentExists(_))));
+                put?;
+                Ok(u64_from(n))
+            };
+            (id, put.await)
         });
     }
 
@@ -369,8 +439,11 @@ impl Packer {
         let mut err = None;
         while let Some(r) = self.puts.join_next().await {
             match r {
-                Ok(Ok(n)) => self.stats.bytes += n,
-                Ok(Err(e)) => {
+                Ok((id, Ok(n))) => {
+                    self.stats.bytes += n;
+                    self.landed.insert(id);
+                }
+                Ok((_, Err(e))) => {
                     err.get_or_insert(e);
                 }
                 Err(e) => {
@@ -392,6 +465,55 @@ mod tests {
     use super::*;
     use crate::ports::Store;
     use crate::sim;
+
+    #[tokio::test]
+    async fn only_landed_segments_that_read_no_missing_one_are_kept() {
+        let (ports, _, _) = sim::ports(1);
+        let remote = Remote::new(Arc::clone(&ports.store));
+        let id = WriterId::new("main", 1);
+        let mut p = Packer::new(
+            remote,
+            Arc::clone(&ports.cpu),
+            Arc::new(Writer::new(id, 0)),
+            1 << 20,
+        );
+        let seg = |n| SegId::new(id, n);
+        let elsewhere = SegId::new(WriterId::new("base", 1), 1);
+        let at = |s: SegId| Loc {
+            seg: s,
+            frame: 0,
+            inner: 0,
+            len: 1,
+        };
+        let h = |n: u8| Hash::of(&[n]);
+        p.shipped.insert(seg(10), vec![]);
+        p.shipped.insert(seg(11), vec![seg(10)]);
+        p.shipped.insert(seg(12), vec![seg(13)]);
+        p.shipped.insert(seg(13), vec![]);
+        p.shipped.insert(seg(14), vec![elsewhere]);
+        p.shipped.insert(seg(15), vec![seg(12)]);
+        for n in [10, 11, 12, 14, 15] {
+            p.landed.insert(seg(n));
+        }
+        for n in 10..16 {
+            p.added.insert(h(u8::try_from(n).unwrap()), at(seg(n)));
+        }
+        p.added.insert(h(99), at(elsewhere));
+        let kept = p.landed();
+        let mut segs: Vec<u32> = (10..16)
+            .filter(|n| kept.contains_key(&h(u8::try_from(*n).unwrap())))
+            .collect();
+        segs.sort_unstable();
+        assert_eq!(
+            segs,
+            [10, 11, 14],
+            "13 failed, so 12 that reads it and 15 that reads 12 are sent again"
+        );
+        assert!(
+            !kept.contains_key(&h(99)),
+            "only objects in this upload's own segments"
+        );
+    }
 
     #[tokio::test]
     async fn packed_objects_read_back_from_another_host() {

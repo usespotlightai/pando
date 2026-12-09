@@ -19,17 +19,24 @@
 //! still mounted, and publishes and detaches each volume it attached but that is no longer
 //! mounted, as after a reboot.
 //!
+//! Docker gives a call one to two minutes, while a publish can take longer. So no call of
+//! Docker's waits for another call's publish: a mount waits only while Docker does and keeps
+//! nothing once Docker has stopped waiting, an unmount answers at once, and a remove that
+//! finds the volume busy answers "try again".
+//!
 //! `pando volume` talks to the control socket, `/run/pando-volume/control.sock`, which root and
 //! the group `--control-group` may use, to checkpoint a volume, delete a checkpoint or list
 //! them.
 
+mod host;
 mod http;
 mod protocol;
 mod stores;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, PoisonError, Weak};
@@ -39,24 +46,23 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::{JoinHandle, JoinSet};
 
+use self::host::{Answers, Host, System};
+use self::http::Caller;
 use self::protocol::{Driver, Info};
 use self::stores::Start;
 use crate::device;
 use crate::exit::{Failed, Failure};
-use crate::serve::{Answered, Request};
+use crate::serve::Answered;
 
 /// The control socket of `pando volume`.
 const CONTROL_SOCKET: &str = "/run/pando-volume/control.sock";
 /// How long the last unmount waits for the branch to be published.
 const PUBLISH_WAIT: &str = "24h";
-/// How long a new device's node may take to appear.
-const NODE_WAIT: Duration = Duration::from_secs(10);
 /// How often the plugin checks that each mounted volume is still attached.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// How often an attach that finds the device's daemon alive tries again, `WATCH_EVERY` apart.
@@ -219,7 +225,7 @@ struct Record {
     /// an attach, cleared once a detach published the branch.
     #[serde(default)]
     attached: bool,
-    /// The callers it is mounted for.
+    /// The mounts Docker holds of it, by the ID it gave each.
     #[serde(default)]
     mounts: BTreeSet<String>,
 }
@@ -235,7 +241,18 @@ enum Origin {
     Made,
 }
 
-/// A volume while the plugin runs: its record, gone once removed, and its attach.
+/// A volume while the plugin runs.
+#[derive(Debug, Default)]
+struct Volume {
+    /// Held across each step that attaches, publishes or detaches the volume, or checkpoints or
+    /// deletes its branch: one such step runs at a time, and the attach stays as it is while
+    /// one runs.
+    ops: Arc<AsyncMutex<()>>,
+    /// Its record and attach, held only for steps that wait on no store.
+    slot: AsyncMutex<Slot>,
+}
+
+/// A volume's record, gone once removed, and its attach.
 #[derive(Debug, Default)]
 struct Slot {
     record: Option<Record>,
@@ -259,46 +276,41 @@ impl Live {
     }
 }
 
-/// The plugin: its directories and the volumes.
+/// A volume left attached, its `ops` lock, and its record.
+type Recovering = (Arc<Volume>, OwnedMutexGuard<()>, Record);
+
+/// Which volumes a release lets go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release {
+    /// One that is mounted for no one.
+    Idle,
+    /// Any, and it forgets its mounts.
+    Always,
+}
+
+/// The plugin: its directories, its host and the volumes.
 #[derive(Debug)]
-struct Plugin {
-    me: Weak<Plugin>,
+struct Plugin<H> {
+    me: Weak<Plugin<H>>,
     args: PluginArgs,
     fuse: bool,
-    slots: std::sync::Mutex<BTreeMap<String, Arc<AsyncMutex<Slot>>>>,
+    host: H,
+    volumes: std::sync::Mutex<BTreeMap<String, Arc<Volume>>>,
     /// The records as last written, read by `Get` and `List` without waiting for a volume.
     records: std::sync::Mutex<BTreeMap<String, Record>>,
-    /// The detaches that the last unmounts started, waited for at the end.
+    /// The recoveries and releases under way, waited for at the end.
     releases: std::sync::Mutex<JoinSet<()>>,
 }
 
 /// Runs the plugin until SIGTERM or SIGINT; then it answers the requests under way, waits for
 /// the detaches it started, and exits. The attaches stay with `pando serve`.
-pub(crate) async fn plugin(mut args: PluginArgs) -> Result<ExitCode> {
-    std::fs::create_dir_all(&args.root).with_context(|| format!("create {}", args.root.display()))?;
-    std::fs::set_permissions(&args.root, std::fs::Permissions::from_mode(0o700))?;
-    args.root = std::fs::canonicalize(&args.root)?;
-    for sub in ["volumes", "state", "mnt", "fuse"] {
-        std::fs::create_dir_all(args.root.join(sub))?;
-    }
+pub(crate) async fn plugin(args: PluginArgs) -> Result<ExitCode> {
     let fuse = match args.frontend {
         Frontend::Fuse => true,
         Frontend::Ublk => false,
         Frontend::Auto => !Path::new("/dev/ublk-control").exists(),
     };
-    let p = Arc::new_cyclic(|me| Plugin {
-        me: Weak::clone(me),
-        args,
-        fuse,
-        slots: std::sync::Mutex::default(),
-        records: std::sync::Mutex::default(),
-        releases: std::sync::Mutex::default(),
-    });
-    let recovering = p.load()?;
-    for (guard, record) in recovering {
-        let p = Arc::clone(&p);
-        tokio::spawn(async move { p.recover(guard, record).await });
-    }
+    let p = Plugin::start(args, fuse, System)?;
     let docker = listen(&p.args.plugin_socket, 0o600, None)?;
     let gid = group_id(&p.args.control_group);
     if gid.is_none() {
@@ -326,18 +338,18 @@ pub(crate) async fn plugin(mut args: PluginArgs) -> Result<ExitCode> {
     let d = Arc::clone(&p);
     let docker = tokio::spawn(http::serve(
         docker,
-        move |r| {
+        move |r, caller| {
             let d = Arc::clone(&d);
-            async move { protocol::docker(&*d, r).await }
+            async move { protocol::docker(&*d, r, &caller).await }
         },
         until(stopped.clone()),
     ));
     let c = Arc::clone(&p);
     let control = tokio::spawn(http::serve(
         control,
-        move |r| {
+        move |r, caller| {
             let c = Arc::clone(&c);
-            async move { protocol::control(&*c, r).await }
+            async move { protocol::control(&*c, r, &caller).await }
         },
         until(stopped),
     ));
@@ -397,7 +409,33 @@ fn group_in(text: &str, name: &str) -> Option<u32> {
     })
 }
 
-impl Plugin {
+impl<H: Host> Plugin<H> {
+    /// The plugin on `args.root`, with the volumes its records name, and a recovery started
+    /// for each one left attached.
+    fn start(mut args: PluginArgs, fuse: bool, host: H) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&args.root).with_context(|| format!("create {}", args.root.display()))?;
+        std::fs::set_permissions(&args.root, std::fs::Permissions::from_mode(0o700))?;
+        args.root = std::fs::canonicalize(&args.root)?;
+        for sub in ["volumes", "state", "mnt", "fuse"] {
+            std::fs::create_dir_all(args.root.join(sub))?;
+        }
+        let p = Arc::new_cyclic(|me| Plugin {
+            me: Weak::clone(me),
+            args,
+            fuse,
+            host,
+            volumes: std::sync::Mutex::default(),
+            records: std::sync::Mutex::default(),
+            releases: std::sync::Mutex::default(),
+        });
+        let recovering = p.load()?;
+        for (v, ops, record) in recovering {
+            let me = Arc::clone(&p);
+            p.background(async move { me.recover(&v, ops, record).await });
+        }
+        Ok(p)
+    }
+
     fn record_path(&self, name: &str) -> PathBuf {
         self.args.root.join("volumes").join(format!("{name}.json"))
     }
@@ -415,7 +453,7 @@ impl Plugin {
     }
 
     /// Reads the records, and locks each volume left attached for [`Plugin::recover`].
-    fn load(&self) -> Result<Vec<(OwnedMutexGuard<Slot>, Record)>> {
+    fn load(&self) -> Result<Vec<Recovering>> {
         let dir = self.args.root.join("volumes");
         let mut recovering = Vec::new();
         let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&dir)
@@ -429,19 +467,22 @@ impl Plugin {
             let text = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
             let r: Record =
                 serde_json::from_slice(&text).with_context(|| format!("parse {}", path.display()))?;
-            let slot = Arc::new(AsyncMutex::new(Slot {
-                record: Some(r.clone()),
-                live: None,
-            }));
+            let v = Arc::new(Volume {
+                ops: Arc::default(),
+                slot: AsyncMutex::new(Slot {
+                    record: Some(r.clone()),
+                    live: None,
+                }),
+            });
             if r.attached
-                && let Ok(guard) = Arc::clone(&slot).try_lock_owned()
+                && let Ok(ops) = Arc::clone(&v.ops).try_lock_owned()
             {
-                recovering.push((guard, r.clone()));
+                recovering.push((Arc::clone(&v), ops, r.clone()));
             }
-            self.slots
+            self.volumes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(r.name.clone(), slot);
+                .insert(r.name.clone(), v);
             self.records
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -452,14 +493,36 @@ impl Plugin {
 
     /// Picks up a volume that was attached when the last plugin stopped: watches it while its
     /// file system is still mounted, or else publishes and detaches it.
-    async fn recover(&self, mut s: OwnedMutexGuard<Slot>, r: Record) {
-        if is_mountpoint(&self.mount_dir(&r.name)) {
-            s.live = Some(self.watch(&r));
+    async fn recover(&self, v: &Volume, _ops: OwnedMutexGuard<()>, r: Record) {
+        if self.host.is_mountpoint(&self.mount_dir(&r.name)) {
+            v.slot.lock().await.live = Some(self.watch(&r));
             return;
         }
-        if let Err(e) = self.release(&mut s).await {
+        if let Err(e) = self.release(v, Release::Always).await {
             eprintln!("volume {}: publish what the last plugin left: {e:#}", r.name);
         }
+    }
+
+    /// Runs `work` on its own task, which the plugin waits for when it stops.
+    fn background(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let mut set = self.releases.lock().unwrap_or_else(PoisonError::into_inner);
+        while set.try_join_next().is_some() {}
+        set.spawn(work);
+    }
+
+    /// Releases volume `name` on its own task, once `ops` or the volume's `ops` lock is held.
+    fn start_release(&self, name: &str, v: Arc<Volume>, which: Release, ops: Option<OwnedMutexGuard<()>>) {
+        let Some(me) = self.me.upgrade() else { return };
+        let name = name.to_owned();
+        self.background(async move {
+            let _ops = match ops {
+                Some(g) => g,
+                None => Arc::clone(&v.ops).lock_owned().await,
+            };
+            if let Err(e) = me.release(&v, which).await {
+                eprintln!("volume {name}: {e:#}");
+            }
+        });
     }
 
     /// Writes `r` to its record file, durably, and to [`Plugin::records`].
@@ -480,13 +543,31 @@ impl Plugin {
         Ok(())
     }
 
-    fn slot(&self, name: &str) -> Result<Arc<AsyncMutex<Slot>>> {
-        self.slots
+    /// Applies `f` to the record of `v` and saves it; fails once the volume is removed.
+    async fn change(&self, v: &Volume, f: impl FnOnce(&mut Record)) -> Result<Record> {
+        let mut s = v.slot.lock().await;
+        let mut r = s.record.clone().context("the volume was removed")?;
+        f(&mut r);
+        self.save(&r)?;
+        s.record = Some(r.clone());
+        Ok(r)
+    }
+
+    fn volume(&self, name: &str) -> Result<Arc<Volume>> {
+        self.volumes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .cloned()
             .with_context(|| format!("no volume {name}"))
+    }
+
+    /// The `ops` lock of volume `name`, unless `caller` leaves first.
+    async fn ops(&self, v: &Volume, name: &str, caller: &Caller) -> Result<OwnedMutexGuard<()>> {
+        tokio::select! {
+            ops = Arc::clone(&v.ops).lock_owned() => Ok(ops),
+            () = caller.left() => bail!("the caller left while volume {name} was busy"),
+        }
     }
 
     /// The socket of the `pando serve` of `store`.
@@ -502,7 +583,7 @@ impl Plugin {
         let mut req = self.send(store, args).await?;
         let mut events = Vec::new();
         loop {
-            match req.next().await? {
+            match req.answered().await? {
                 Answered::Out(l) => {
                     events.push(serde_json::from_str(&l).with_context(|| format!("pando answered {l:?}"))?);
                 }
@@ -513,15 +594,10 @@ impl Plugin {
         }
     }
 
-    async fn send(&self, store: &str, args: &[&OsStr]) -> Result<Request> {
+    async fn send(&self, store: &str, args: &[&OsStr]) -> Result<H::Answers> {
         let socket = self.serve_socket(store)?;
-        let argv: Vec<OsString> = ["pando", "--json"]
-            .into_iter()
-            .map(OsStr::new)
-            .chain(args.iter().copied())
-            .map(OsStr::to_os_string)
-            .collect();
-        Request::send(&socket, Path::new("/"), &argv)
+        self.host
+            .send(&socket, args)
             .await
             .with_context(|| format!("store {store}: is pando-serve@{store}.service running?"))
     }
@@ -536,7 +612,7 @@ impl Plugin {
     /// the lowest one from `--first-device` that neither the host nor another volume uses.
     fn device_for(&self, r: &Record) -> u32 {
         if let Some(id) = r.device
-            && (r.attached || !ublk_exists(id))
+            && (r.attached || !self.host.ublk_exists(id))
         {
             return id;
         }
@@ -549,7 +625,7 @@ impl Plugin {
             .filter_map(|o| o.device)
             .collect();
         (self.args.first_device..u32::MAX)
-            .find(|id| !taken.contains(id) && !ublk_exists(*id))
+            .find(|id| !taken.contains(id) && !self.host.ublk_exists(*id))
             .unwrap_or(self.args.first_device)
     }
 
@@ -593,7 +669,7 @@ impl Plugin {
         let mut req = self.send(&r.store, &args).await?;
         let mut events = Vec::new();
         loop {
-            match req.next().await? {
+            match req.answered().await? {
                 Answered::Out(l) => {
                     let v: Value =
                         serde_json::from_str(&l).with_context(|| format!("pando answered {l:?}"))?;
@@ -642,7 +718,7 @@ impl Plugin {
         };
         let mut status = false;
         loop {
-            match req.next().await {
+            match req.answered().await {
                 Ok(Answered::Out(l)) => {
                     status |= serde_json::from_str::<Value>(&l).is_ok_and(|e| e["event"] == "status");
                 }
@@ -658,14 +734,14 @@ impl Plugin {
     fn watch(&self, r: &Record) -> Live {
         let busy = Arc::new(AsyncMutex::new(()));
         let watch = {
-            let me = self.me.upgrade();
+            let me = Weak::clone(&self.me);
             let r = r.clone();
             let busy = Arc::clone(&busy);
             tokio::spawn(async move {
-                let Some(me) = me else { return };
                 let mut said = String::new();
                 loop {
                     tokio::time::sleep(WATCH_EVERY).await;
+                    let Some(me) = me.upgrade() else { return };
                     let _busy = busy.lock().await;
                     if me.serving(&r).await {
                         said.clear();
@@ -693,7 +769,9 @@ impl Plugin {
     /// The block device the file system of `r` is on while it is attached.
     fn block_device(&self, r: &Record) -> Result<PathBuf> {
         if r.fuse {
-            let lo = loop_device_of(&self.fuse_dir(&r.name).join("disk.img"))?;
+            let lo = self
+                .host
+                .loop_device_of(&self.fuse_dir(&r.name).join("disk.img"))?;
             return lo.with_context(|| format!("no loop device serves volume {}", r.name));
         }
         Ok(PathBuf::from(format!(
@@ -702,52 +780,76 @@ impl Plugin {
         )))
     }
 
-    /// Attaches the volume of `s` and mounts its file system, making one first if the volume
-    /// is new.
-    async fn bring_up(&self, s: &mut Slot) -> Result<()> {
-        let mut r = s.record.clone().context("the volume was removed")?;
-        if s.live.is_none() {
-            r.fuse = self.fuse;
-            if !r.fuse {
-                r.device = Some(self.device_for(&r));
-            }
-            r.attached = true;
-            self.save(&r)?;
-            s.record = Some(r.clone());
+    /// Records mount `id` of volume `v` while its file system is mounted and no release has
+    /// begun; whether it did.
+    async fn join(&self, v: &Volume, id: &str) -> Result<bool> {
+        let mut s = v.slot.lock().await;
+        let Some(mut r) = s.record.clone() else {
+            return Ok(false);
+        };
+        if s.live.is_none() || !self.host.is_mountpoint(&self.mount_dir(&r.name)) {
+            return Ok(false);
+        }
+        r.mounts.insert(id.to_owned());
+        self.save(&r)?;
+        s.record = Some(r);
+        Ok(true)
+    }
+
+    /// Attaches volume `v` unless it is, and mounts its file system, making one first if the
+    /// volume is new. The caller holds `v.ops`.
+    async fn bring_up(&self, v: &Volume) -> Result<()> {
+        let (mut r, live) = {
+            let s = v.slot.lock().await;
+            (
+                s.record.clone().context("the volume was removed")?,
+                s.live.is_some(),
+            )
+        };
+        if !live {
+            r = self
+                .change(v, |r| {
+                    r.fuse = self.fuse;
+                    if !r.fuse {
+                        r.device = Some(self.device_for(r));
+                    }
+                    r.attached = true;
+                })
+                .await?;
             self.ensure_attached(&r).await?;
-            s.live = Some(self.watch(&r));
+            v.slot.lock().await.live = Some(self.watch(&r));
         }
         let mnt = self.mount_dir(&r.name);
-        if is_mountpoint(&mnt) {
+        if self.host.is_mountpoint(&mnt) {
             return Ok(());
         }
         let mounted = async {
             let dev = self.block_device(&r)?;
-            appeared(&dev, NODE_WAIT).await?;
-            if !has_ext4(&dev).await? {
+            if !self.host.holds_ext4(&dev).await? {
                 if !r.format {
                     bail!(
                         "branch {} holds no ext4 file system; create the volume with -o size=… for an empty one",
                         r.branch
                     );
                 }
-                tool("mkfs.ext4", &["-q".as_ref(), "-F".as_ref(), dev.as_os_str()]).await?;
+                self.host
+                    .tool("mkfs.ext4", &["-q".as_ref(), "-F".as_ref(), dev.as_os_str()])
+                    .await?;
             }
             if r.format {
-                r.format = false;
-                self.save(&r)?;
-                s.record = Some(r.clone());
+                self.change(v, |r| r.format = false).await?;
             }
             std::fs::create_dir_all(&mnt)?;
-            tool(
-                "mount",
-                &["-t".as_ref(), "ext4".as_ref(), dev.as_os_str(), mnt.as_os_str()],
-            )
-            .await
+            self.host
+                .tool(
+                    "mount",
+                    &["-t".as_ref(), "ext4".as_ref(), dev.as_os_str(), mnt.as_os_str()],
+                )
+                .await
         }
         .await;
         if let Err(e) = mounted {
-            if let Err(re) = self.release(s).await {
+            if let Err(re) = self.release(v, Release::Always).await {
                 eprintln!("volume {}: {re:#}", r.name);
             }
             return Err(e);
@@ -755,22 +857,34 @@ impl Plugin {
         Ok(())
     }
 
-    /// Unmounts the volume of `s` and detaches it, which publishes its branch, attaching it
-    /// first when no daemon serves it, as after a reboot, so the writes the host holds reach
-    /// the store. Clears `attached` once the store has every write.
-    async fn release(&self, s: &mut Slot) -> Result<()> {
-        let mut r = s.record.clone().context("the volume was removed")?;
+    /// Unmounts volume `v` and detaches it, which publishes its branch, attaching it first when
+    /// no daemon serves it, as after a reboot, so the writes the host holds reach the store.
+    /// Clears `attached` and the mounts once the store has every write. The caller holds
+    /// `v.ops`.
+    async fn release(&self, v: &Volume, which: Release) -> Result<()> {
+        let (r, live) = {
+            let mut s = v.slot.lock().await;
+            let r = s.record.clone().context("the volume was removed")?;
+            if which == Release::Idle && (!r.mounts.is_empty() || s.live.is_none()) {
+                return Ok(());
+            }
+            (r, s.live.take())
+        };
         let mnt = self.mount_dir(&r.name);
-        if is_mountpoint(&mnt) {
-            tool("umount", &[mnt.as_os_str()]).await?;
+        if self.host.is_mountpoint(&mnt)
+            && let Err(e) = self.host.tool("umount", &[mnt.as_os_str()]).await
+        {
+            v.slot.lock().await.live = live;
+            return Err(e);
         }
-        if let Some(live) = s.live.take() {
+        if let Some(live) = live {
             live.end().await;
         }
-        if !r.fuse && r.device.is_none() {
-            r.device = Some(self.device_for(&r));
-            self.save(&r)?;
-        }
+        let r = if !r.fuse && r.device.is_none() {
+            self.change(v, |r| r.device = Some(self.device_for(r))).await?
+        } else {
+            r
+        };
         self.ensure_attached(&r).await?;
         let [how, at] = self.served(&r)?;
         let tag = format!("volume {}", r.name);
@@ -787,24 +901,31 @@ impl Plugin {
         )
         .await
         .with_context(|| format!("detach volume {}", r.name))?;
-        r.attached = false;
-        r.mounts.clear();
-        self.save(&r)?;
-        s.record = Some(r);
+        self.change(v, |r| {
+            r.attached = false;
+            r.mounts.clear();
+        })
+        .await?;
         Ok(())
     }
 }
 
-impl Driver for Plugin {
-    async fn create(&self, name: &str, opts: &BTreeMap<String, String>) -> Result<()> {
+/// Docker calls `Remove` only for a volume no container refers to, so a remove forgets the
+/// mounts a volume still records, as of a `Mount` whose answer Docker no longer waited for.
+/// Mount, unmount and remove never wait for a publish, a detach or a checkpoint of another
+/// call: a mount waits only while its caller does, an unmount leaves the last release to a
+/// task of its own, and a remove that finds the volume busy or attached answers "try again".
+impl<H: Host> Driver for Plugin<H> {
+    async fn create(&self, name: &str, opts: &BTreeMap<String, String>, caller: &Caller) -> Result<()> {
         stores::valid("volume", name)?;
         let o = stores::create_options(name, opts)?;
-        let slot = {
-            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(slots.entry(name.to_owned()).or_default())
+        let v = {
+            let mut volumes = self.volumes.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(volumes.entry(name.to_owned()).or_default())
         };
-        let mut s = slot.lock().await;
-        if let Some(r) = &s.record {
+        let _ops = self.ops(&v, name, caller).await?;
+        let existing = v.slot.lock().await.record.clone();
+        if let Some(r) = existing {
             if r.store == o.store && r.branch == o.branch {
                 return Ok(());
             }
@@ -855,22 +976,39 @@ impl Driver for Plugin {
             attached: false,
             mounts: BTreeSet::new(),
         };
+        let mut s = v.slot.lock().await;
         self.save(&r)?;
         s.record = Some(r);
         Ok(())
     }
 
     async fn remove(&self, name: &str) -> Result<()> {
-        let slot = self.slot(name)?;
-        let mut s = slot.lock().await;
-        let r = s.record.clone().with_context(|| format!("no volume {name}"))?;
-        if r.mounts.is_empty() && s.live.is_none() && r.attached {
-            self.release(&mut s).await?;
-        }
-        let r = s.record.clone().with_context(|| format!("no volume {name}"))?;
-        if !r.mounts.is_empty() || s.live.is_some() || r.attached {
+        let Ok(v) = self.volume(name) else {
+            return Ok(());
+        };
+        let Ok(ops) = Arc::clone(&v.ops).try_lock_owned() else {
             return Err(crate::exit::InUse(format!(
-                "volume {name} is mounted, or its branch is still being published; try again"
+                "volume {name} is being attached, published or checkpointed; try again"
+            ))
+            .into());
+        };
+        let (r, live) = {
+            let s = v.slot.lock().await;
+            (s.record.clone(), s.live.is_some())
+        };
+        let Some(r) = r else {
+            return Ok(());
+        };
+        if live || r.attached || !r.mounts.is_empty() {
+            if !r.mounts.is_empty() {
+                eprintln!(
+                    "volume {name}: Docker removes it, so it is mounted for no one: forgetting {} mounts",
+                    r.mounts.len()
+                );
+            }
+            self.start_release(name, Arc::clone(&v), Release::Always, Some(ops));
+            return Err(crate::exit::InUse(format!(
+                "volume {name}: its branch is still being published; try again"
             ))
             .into());
         }
@@ -888,48 +1026,49 @@ impl Driver for Plugin {
         }
         let path = self.record_path(name);
         std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-        s.record = None;
+        v.slot.lock().await.record = None;
         self.records
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(name);
-        self.slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(name);
+        let mut volumes = self.volumes.lock().unwrap_or_else(PoisonError::into_inner);
+        if volumes.get(name).is_some_and(|o| Arc::ptr_eq(o, &v)) {
+            volumes.remove(name);
+        }
+        drop(ops);
         Ok(())
     }
 
-    async fn mount(&self, name: &str, id: &str) -> Result<PathBuf> {
-        let slot = self.slot(name)?;
-        let mut s = slot.lock().await;
-        self.bring_up(&mut s).await?;
-        let mut r = s.record.clone().context("the volume was removed")?;
-        r.mounts.insert(id.to_owned());
-        self.save(&r)?;
-        s.record = Some(r);
+    async fn mount(&self, name: &str, id: &str, caller: &Caller) -> Result<PathBuf> {
+        let v = self.volume(name)?;
+        if self.join(&v, id).await? {
+            return Ok(self.mount_dir(name));
+        }
+        let ops = self.ops(&v, name, caller).await?;
+        self.bring_up(&v).await?;
+        if caller.gone() {
+            self.start_release(name, v, Release::Idle, Some(ops));
+            bail!("volume {name}: the caller left before the mount ended, so it is not kept");
+        }
+        if !self.join(&v, id).await? {
+            bail!("volume {name} is not mounted after its mount");
+        }
         Ok(self.mount_dir(name))
     }
 
     async fn unmount(&self, name: &str, id: &str) -> Result<()> {
-        let slot = self.slot(name)?;
-        let mut s = slot.lock_owned().await;
-        let mut r = s.record.clone().with_context(|| format!("no volume {name}"))?;
-        r.mounts.remove(id);
-        self.save(&r)?;
-        let last = r.mounts.is_empty() && s.live.is_some();
-        s.record = Some(r);
+        let v = self.volume(name)?;
+        let last = {
+            let mut s = v.slot.lock().await;
+            let mut r = s.record.clone().with_context(|| format!("no volume {name}"))?;
+            r.mounts.remove(id);
+            self.save(&r)?;
+            let last = r.mounts.is_empty() && s.live.is_some();
+            s.record = Some(r);
+            last
+        };
         if last {
-            let me = self.me.upgrade().context("the plugin is stopping")?;
-            let name = name.to_owned();
-            self.releases
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .spawn(async move {
-                    if let Err(e) = me.release(&mut s).await {
-                        eprintln!("volume {name}: {e:#}");
-                    }
-                });
+            self.start_release(name, v, Release::Idle, None);
         }
         Ok(())
     }
@@ -945,16 +1084,22 @@ impl Driver for Plugin {
         Ok(records.values().map(|r| self.info(r)).collect())
     }
 
-    async fn checkpoint(&self, volume: &str, checkpoint: &str) -> Result<Value> {
+    async fn checkpoint(&self, volume: &str, checkpoint: &str, caller: &Caller) -> Result<Value> {
         stores::valid("checkpoint", checkpoint)?;
-        let slot = self.slot(volume)?;
-        let mut s = slot.lock().await;
-        let r = s.record.clone().with_context(|| format!("no volume {volume}"))?;
+        let v = self.volume(volume)?;
+        let _ops = self.ops(&v, volume, caller).await?;
+        let (r, live) = {
+            let s = v.slot.lock().await;
+            (
+                s.record.clone().with_context(|| format!("no volume {volume}"))?,
+                s.live.is_some(),
+            )
+        };
         let tag = format!("volume {volume}");
-        if s.live.is_some() {
+        if live {
             let mnt = self.mount_dir(volume);
-            if is_mountpoint(&mnt) {
-                tool("sync", &["-f".as_ref(), mnt.as_os_str()]).await?;
+            if self.host.is_mountpoint(&mnt) {
+                self.host.tool("sync", &["-f".as_ref(), mnt.as_os_str()]).await?;
             }
             let [how, at] = self.served(&r)?;
             self.run(
@@ -964,7 +1109,7 @@ impl Driver for Plugin {
             )
             .await?;
         } else if r.attached {
-            self.release(&mut s).await?;
+            self.release(&v, Release::Always).await?;
         }
         let events = self
             .run(
@@ -998,7 +1143,7 @@ impl Driver for Plugin {
     }
 }
 
-impl Plugin {
+impl<H: Host> Plugin<H> {
     fn info(&self, r: &Record) -> Info {
         let mounted = !r.mounts.is_empty();
         let device = if r.fuse {
@@ -1051,129 +1196,298 @@ fn one_event(events: Vec<Value>, name: &str) -> Result<Value> {
         .with_context(|| format!("no {name} event"))
 }
 
-/// Whether ublk device `id` is on this host, as sysfs says from the moment it is added.
-fn ublk_exists(id: u32) -> bool {
-    Path::new(&format!("/sys/class/ublk-char/ublkc{id}")).exists()
-        || Path::new(&format!("/dev/ublkc{id}")).exists()
-        || Path::new(&format!("/dev/ublkb{id}")).exists()
-}
-
-/// Runs `program` with `args`; fails with what it printed when it fails.
-async fn tool(program: &str, args: &[&OsStr]) -> Result<()> {
-    let out = tokio::process::Command::new(program)
-        .args(args)
-        .output()
-        .await
-        .with_context(|| format!("run {program}"))?;
-    if !out.status.success() {
-        bail!(
-            "{program} {}: {}",
-            args.iter()
-                .map(|a| a.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-/// Waits at most `wait` for the node of block device `dev`, which the host's device manager
-/// may make only after the device serves.
-async fn appeared(dev: &Path, wait: Duration) -> Result<()> {
-    let until = tokio::time::Instant::now() + wait;
-    loop {
-        match tokio::fs::metadata(dev).await {
-            Ok(m) if m.file_type().is_block_device() => return Ok(()),
-            Ok(_) => bail!("{} is not a block device", dev.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && tokio::time::Instant::now() < until => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("{} did not appear within {wait:?}", dev.display()));
-            }
-        }
-    }
-}
-
-/// Whether block device `dev` holds an ext4 (or ext2/3) superblock.
-async fn has_ext4(dev: &Path) -> Result<bool> {
-    let mut f = tokio::fs::File::open(dev)
-        .await
-        .with_context(|| format!("open {}", dev.display()))?;
-    f.seek(std::io::SeekFrom::Start(1024 + 56)).await?;
-    let mut magic = [0u8; 2];
-    f.read_exact(&mut magic).await?;
-    Ok(magic == [0x53, 0xef])
-}
-
-/// Whether a file system is mounted at `p`, as this process's mount table says.
-fn is_mountpoint(p: &Path) -> bool {
-    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|t| mounted_in(&t, p))
-}
-
-fn mounted_in(mountinfo: &str, p: &Path) -> bool {
-    let want = p.as_os_str().to_string_lossy();
-    mountinfo
-        .lines()
-        .any(|l| l.split(' ').nth(4).is_some_and(|m| unescape(m) == want))
-}
-
-/// A mount table field with its octal escapes (`\040` for a space) undone.
-fn unescape(field: &str) -> String {
-    let b = field.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let code = b
-            .get(i + 1..i + 4)
-            .filter(|_| b[i] == b'\\')
-            .and_then(|o| std::str::from_utf8(o).ok())
-            .and_then(|o| u8::from_str_radix(o, 8).ok());
-        if let Some(c) = code {
-            out.push(c);
-            i += 4;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// The loop device bound to `file`, from sysfs.
-fn loop_device_of(file: &Path) -> Result<Option<PathBuf>> {
-    let want = file.as_os_str().to_string_lossy().into_owned();
-    for e in std::fs::read_dir("/sys/block")? {
-        let e = e?;
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("loop") {
-            continue;
-        }
-        if let Ok(b) = std::fs::read_to_string(e.path().join("loop/backing_file"))
-            && b.trim_end() == want
-        {
-            return Ok(Some(PathBuf::from(format!("/dev/{name}"))));
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use clap::Parser;
 
     use super::*;
     use crate::{Cli, Command};
 
-    #[test]
-    fn the_mount_table_names_mount_points_with_escapes() {
-        let table = "36 35 98:0 / /mnt/a\\040b rw,noatime - ext4 /dev/ublkb4096 rw\n\
-                     37 35 98:1 / /var/lib/pando-volume/mnt/v1 rw - ext4 /dev/ublkb4097 rw\n";
-        assert!(mounted_in(table, Path::new("/mnt/a b")));
-        assert!(mounted_in(table, Path::new("/var/lib/pando-volume/mnt/v1")));
-        assert!(!mounted_in(table, Path::new("/var/lib/pando-volume/mnt")));
-        assert_eq!(unescape("a\\134b\\0"), "a\\b\\0");
+    /// A host whose stores, devices and mounts are sets, and whose `publish`, `checkpoint` and
+    /// `attach` wait while a test holds their gate.
+    #[derive(Debug, Default)]
+    struct Fake {
+        state: std::sync::Mutex<FakeState>,
+        publish: tokio::sync::RwLock<()>,
+        checkpoint: tokio::sync::RwLock<()>,
+        attach: tokio::sync::RwLock<()>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct FakeState {
+        branches: BTreeSet<String>,
+        served: BTreeSet<String>,
+        mounted: BTreeSet<PathBuf>,
+        formatted: BTreeSet<PathBuf>,
+        ran: Vec<String>,
+    }
+
+    impl Answers for VecDeque<Answered> {
+        fn answered(&mut self) -> impl Future<Output = Result<Answered>> + Send {
+            std::future::ready(self.pop_front().context("the answer ended"))
+        }
+    }
+
+    impl Fake {
+        fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
+            self.state.lock().unwrap()
+        }
+
+        fn ran(&self, command: &str) -> bool {
+            self.state().ran.iter().any(|c| c.starts_with(command))
+        }
+    }
+
+    impl Host for Fake {
+        type Answers = VecDeque<Answered>;
+
+        async fn send(&self, _: &Path, args: &[&OsStr]) -> Result<VecDeque<Answered>> {
+            let a: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            self.state().ran.push(a.join(" "));
+            match a[0].as_str() {
+                "publish" => drop(self.publish.read().await),
+                "checkpoint" => drop(self.checkpoint.read().await),
+                "attach" => drop(self.attach.read().await),
+                _ => {}
+            }
+            let mut st = self.state();
+            let mut out = VecDeque::new();
+            let mut event = |v: Value| out.push_back(Answered::Out(v.to_string()));
+            match a[0].as_str() {
+                "refs" => {
+                    for b in &st.branches {
+                        event(json!({"event": "ref", "branch": b}));
+                    }
+                }
+                "init" => {
+                    st.branches.insert(a[1].clone());
+                }
+                "branch" => {
+                    st.branches.insert(a[a.len() - 1].clone());
+                }
+                "delete" => {
+                    st.branches.remove(&a[1]);
+                }
+                "attach" => {
+                    st.served.insert(a[5].clone());
+                    event(json!({"event": "attached"}));
+                }
+                "status" if st.served.contains(&a[2]) => event(json!({"event": "status"})),
+                "detach" => {
+                    st.served.remove(&a[2]);
+                }
+                "checkpoint" => event(json!({"event": "checkpointed", "branch": a[1], "checkpoint": a[2]})),
+                _ => {}
+            }
+            out.push_back(Answered::Exit(0));
+            Ok(out)
+        }
+
+        fn tool(&self, program: &str, args: &[&OsStr]) -> impl Future<Output = Result<()>> + Send {
+            let last = PathBuf::from(args[args.len() - 1]);
+            let mut st = self.state();
+            st.ran.push(program.to_owned());
+            match program {
+                "mount" => {
+                    st.mounted.insert(last);
+                }
+                "umount" => {
+                    st.mounted.remove(&last);
+                }
+                "mkfs.ext4" => {
+                    st.formatted.insert(last);
+                }
+                _ => {}
+            }
+            std::future::ready(Ok(()))
+        }
+
+        fn is_mountpoint(&self, p: &Path) -> bool {
+            self.state().mounted.contains(p)
+        }
+
+        fn ublk_exists(&self, _: u32) -> bool {
+            false
+        }
+
+        fn loop_device_of(&self, _: &Path) -> Result<Option<PathBuf>> {
+            Ok(None)
+        }
+
+        fn holds_ext4(&self, dev: &Path) -> impl Future<Output = Result<bool>> + Send {
+            std::future::ready(Ok(self.state().formatted.contains(dev)))
+        }
+    }
+
+    const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+
+    fn start(root: &Path, host: Fake) -> Arc<Plugin<Fake>> {
+        let args = PluginArgs {
+            plugin_socket: root.join("plugin.sock"),
+            control: root.join("control.sock"),
+            control_group: "docker".into(),
+            serve: root.join("serve"),
+            root: root.join("volumes"),
+            frontend: Frontend::Ublk,
+            first_device: 4096,
+        };
+        Plugin::start(args, false, host).unwrap()
+    }
+
+    fn stays() -> Caller {
+        Caller::new().1
+    }
+
+    async fn new_volume(p: &Plugin<Fake>, name: &str) {
+        let opts = BTreeMap::from([("store".into(), "t".into()), ("size".into(), "64M".into())]);
+        p.create(name, &opts, &stays()).await.unwrap();
+    }
+
+    /// Waits for the recoveries and releases under way.
+    async fn settle(p: &Plugin<Fake>) {
+        loop {
+            let mut set = std::mem::take(&mut *p.releases.lock().unwrap());
+            if set.is_empty() {
+                return;
+            }
+            while set.join_next().await.is_some() {}
+        }
+    }
+
+    fn record(p: &Plugin<Fake>, name: &str) -> Option<Record> {
+        p.records.lock().unwrap().get(name).cloned()
+    }
+
+    async fn until(what: impl Fn() -> bool + Send + Sync) {
+        tokio::time::timeout(ANSWERS_WITHIN, async {
+            while !what() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_mount_that_docker_gave_up_on_behind_a_checkpoint_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(dir.path(), Fake::default());
+        new_volume(&p, "v").await;
+        let held = p.host.checkpoint.write().await;
+        let checkpoint = tokio::spawn({
+            let p = Arc::clone(&p);
+            async move { p.checkpoint("v", "c1", &stays()).await }
+        });
+        until(|| p.host.ran("checkpoint")).await;
+        let (deadline, caller) = Caller::new();
+        let mount = tokio::spawn({
+            let p = Arc::clone(&p);
+            async move { p.mount("v", "m1", &caller).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!mount.is_finished(), "the mount waits for the checkpoint");
+        deadline.send_replace(true);
+        let e = tokio::time::timeout(ANSWERS_WITHIN, mount)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(e.is_err(), "{e:?}");
+        drop(held);
+        checkpoint.await.unwrap().unwrap();
+        settle(&p).await;
+        let r = record(&p, "v").unwrap();
+        assert!(r.mounts.is_empty() && !r.attached, "{r:?}");
+        assert!(p.host.state().mounted.is_empty());
+        p.remove("v").await.unwrap();
+        assert!(record(&p, "v").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_mount_that_finishes_after_docker_gave_up_is_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(dir.path(), Fake::default());
+        new_volume(&p, "v").await;
+        let held = p.host.attach.write().await;
+        let (deadline, caller) = Caller::new();
+        let mount = tokio::spawn({
+            let p = Arc::clone(&p);
+            async move { p.mount("v", "m1", &caller).await }
+        });
+        until(|| p.host.ran("attach")).await;
+        deadline.send_replace(true);
+        drop(held);
+        assert!(mount.await.unwrap().is_err());
+        settle(&p).await;
+        let r = record(&p, "v").unwrap();
+        assert!(r.mounts.is_empty() && !r.attached, "{r:?}");
+        let st = p.host.state();
+        assert!(st.mounted.is_empty() && st.served.is_empty(), "{st:?}");
+    }
+
+    #[tokio::test]
+    async fn mount_unmount_and_remove_answer_while_a_checkpoint_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(dir.path(), Fake::default());
+        new_volume(&p, "v").await;
+        let mnt = p.mount("v", "a", &stays()).await.unwrap();
+        let held = p.host.publish.write().await;
+        let checkpoint = tokio::spawn({
+            let p = Arc::clone(&p);
+            async move { p.checkpoint("v", "c1", &stays()).await }
+        });
+        until(|| p.host.ran("publish")).await;
+        let answers = async {
+            assert_eq!(p.mount("v", "b", &stays()).await.unwrap(), mnt);
+            p.unmount("v", "a").await.unwrap();
+            p.unmount("v", "b").await.unwrap();
+            p.remove("v").await
+        };
+        let removed = tokio::time::timeout(ANSWERS_WITHIN, answers).await.unwrap();
+        assert_eq!(Failure::of(&removed.unwrap_err()), Failure::InUse);
+        assert!(
+            p.host.state().mounted.contains(&mnt) && !p.host.ran("detach"),
+            "the volume stays as it is while the checkpoint publishes it"
+        );
+        drop(held);
+        let e = checkpoint.await.unwrap().unwrap();
+        assert_eq!(e["checkpoint"], "c1");
+        settle(&p).await;
+        assert!(p.host.state().mounted.is_empty() && p.host.ran("detach"));
+        p.remove("v").await.unwrap();
+        assert!(p.host.state().branches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_remove_forgets_mounts_docker_no_longer_holds_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = start(dir.path(), Fake::default());
+        new_volume(&first, "v").await;
+        first.mount("v", "lost", &stays()).await.unwrap();
+        let host = Fake::default();
+        *host.state() = first.host.state().clone();
+        drop(first);
+        let p = start(dir.path(), host);
+        settle(&p).await;
+        assert_eq!(
+            record(&p, "v").unwrap().mounts,
+            BTreeSet::from(["lost".to_owned()])
+        );
+        let e = tokio::time::timeout(ANSWERS_WITHIN, p.remove("v"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(Failure::of(&e), Failure::InUse);
+        settle(&p).await;
+        p.remove("v").await.unwrap();
+        let st = p.host.state().clone();
+        assert!(
+            st.branches.is_empty() && st.mounted.is_empty() && st.served.is_empty(),
+            "{st:?}"
+        );
+        assert!(record(&p, "v").is_none());
+        assert!(p.remove("v").await.is_ok(), "a volume removed already is gone");
     }
 
     #[test]

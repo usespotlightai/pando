@@ -38,6 +38,7 @@ mod remote;
 pub mod sim;
 pub mod store_format;
 mod tree;
+mod uplink;
 mod volume;
 
 pub use attach::{AttachOptions, Attachment, FinishReport, SnapshotCounts, WarmReport};
@@ -48,4 +49,4 @@ pub use import::{ImportReport, import};
 pub use packer::PackStats;
 pub use ports::Ports;
 pub use remote::RemoteStats;
-pub use volume::{CheckpointReport, LogMode, PassTimes, STORE_WAIT, Volume};
+pub use volume::{CheckpointReport, LogMode, PassTimes, STORE_WAIT, UploadFailures, Volume};

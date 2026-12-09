@@ -201,11 +201,48 @@ struct Up {
     fenced: bool,
     gen_taken: bool,
     error: Option<Arc<Error>>,
+    /// The upload passes failing now; `None` once one succeeds.
+    failed: Option<UploadFailures>,
+    /// The runs of failed upload passes since the branch opened.
+    failed_runs: u64,
     last: Option<PackStats>,
     /// Upload passes that moved the ref since the branch opened, and the segment bytes they put.
     passes: u64,
     put_bytes: u64,
     last_times: Option<PassTimes>,
+}
+impl Up {
+    fn new(version: Version, root: Entry, size: u64) -> Up {
+        Up {
+            version,
+            published: root,
+            published_size: size,
+            uploaded: root,
+            last_from: Hash::ZERO,
+            publishing: Entry::EMPTY,
+            fenced: false,
+            gen_taken: false,
+            error: None,
+            failed: None,
+            failed_runs: 0,
+            last: None,
+            passes: 0,
+            put_bytes: 0,
+            last_times: None,
+        }
+    }
+}
+
+/// A run of upload passes that failed one after another, which the uploader retries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadFailures {
+    /// Which run it is since the branch opened, from 1; a later run follows a pass that
+    /// succeeded.
+    pub run: u64,
+    /// The passes of the run, at least 1.
+    pub passes: u64,
+    /// Why the last of them failed.
+    pub last: String,
 }
 
 /// How long the parts of one upload pass took.
@@ -294,6 +331,10 @@ struct Inner {
     /// When committed flushes not yet uploaded were committed: the earliest time of each run
     /// of flushes, keyed by the last flush of the run.
     unuploaded: Mutex<VecDeque<(u64, Instant)>>,
+    /// Where the store has the objects of this open's upload passes that did not publish, in
+    /// segments that read no segment the store lacks. No published root reaches them, so only
+    /// a later pass of this open, whose writer generation keeps them from GC, may use them.
+    unpublished: Mutex<Arc<HashMap<Hash, pando_format::Loc>>>,
 }
 
 /// One writable branch.
@@ -433,21 +474,7 @@ impl Volume {
             mem: Mutex::new(mem),
             commit: AsyncMutex::new(()),
             persisting: AsyncMutex::new(()),
-            up: Mutex::new(Up {
-                version: version.clone(),
-                published: r.root,
-                published_size: r.size,
-                uploaded: r.root,
-                last_from: Hash::ZERO,
-                publishing: Entry::EMPTY,
-                fenced: false,
-                gen_taken: false,
-                error: None,
-                last: None,
-                passes: 0,
-                put_bytes: 0,
-                last_times: None,
-            }),
+            up: Mutex::new(Up::new(version.clone(), r.root, r.size)),
             changed: watch::Sender::new(0),
             kick: Notify::new(),
             full: Notify::new(),
@@ -467,6 +494,7 @@ impl Volume {
             store_wait: AtomicU64::new(millis(STORE_WAIT)),
             rng: Arc::clone(&ports.rng),
             unuploaded: Mutex::default(),
+            unpublished: Mutex::default(),
         });
         let weak: Weak<Inner> = Arc::downgrade(&inner);
         let roots: Weak<dyn Roots> = weak;
@@ -751,7 +779,7 @@ impl Volume {
 
     /// Commits completed writes locally and durably, then nudges the uploader.
     pub async fn flush(&self) -> Result<()> {
-        self.inner.flush().await
+        self.inner.flush().await.map(|_| ())
     }
 
     /// Flushes and waits until everything is published in the store.
@@ -767,7 +795,7 @@ impl Volume {
             let up = self.inner.up.lock();
             (up.passes, up.put_bytes)
         };
-        self.inner.flush().await?;
+        let seq = self.inner.flush().await?;
         let flushed = Instant::now();
         let (target, size) = {
             let m = self.inner.mem.lock();
@@ -777,8 +805,10 @@ impl Volume {
         self.inner.kick.notify_one();
         loop {
             {
+                let uploaded = *self.inner.uploaded_seq.borrow();
                 let up = self.inner.up.lock();
-                if (up.last_from == target || up.uploaded.hash == target) && up.published_size >= size {
+                let holds = up.last_from == target || up.uploaded.hash == target || uploaded >= seq;
+                if holds && up.published_size >= size {
                     let passes = up.passes - passes_before;
                     return Ok(CheckpointReport {
                         flush: flushed - t0,
@@ -817,6 +847,13 @@ impl Volume {
     /// Why the uploader stopped for good, once it has: no later upload can publish the branch.
     pub fn upload_error(&self) -> Option<Arc<Error>> {
         self.inner.up.lock().error.clone()
+    }
+
+    /// The upload passes that failed since the last one that succeeded; `None` while the last
+    /// pass succeeded. The uploader retries each failure that may pass, so this is the only
+    /// trace of one.
+    pub fn upload_failures(&self) -> Option<UploadFailures> {
+        self.inner.up.lock().failed.clone()
     }
 
     /// What the last upload packed.
@@ -1514,7 +1551,7 @@ impl Inner {
         Ok(())
     }
 
-    async fn flush(&self) -> Result<()> {
+    async fn flush(&self) -> Result<u64> {
         let seq = self.commit_flush().await?;
         if self.log.mode() == LogMode::Strict {
             match self.store_wait() {
@@ -1524,7 +1561,7 @@ impl Inner {
                     .map_err(|_| unanswered(format!("the write log of {}", self.name), wait))??,
             }
         }
-        Ok(())
+        Ok(seq)
     }
 
     /// Commits completed writes locally and durably; returns the number of the last flush.
@@ -1744,10 +1781,27 @@ impl Inner {
                 Ok(()) => {
                     refused = 0;
                     failed = 0;
+                    let mut up = self.up.lock();
+                    if !up.fenced {
+                        up.failed = None;
+                    }
                     continue;
                 }
                 Err(e) => e,
             };
+            {
+                let mut up = self.up.lock();
+                let (run, passes) = match &up.failed {
+                    Some(f) => (f.run, f.passes + 1),
+                    None => (up.failed_runs + 1, 1),
+                };
+                up.failed_runs = run;
+                up.failed = Some(UploadFailures {
+                    run,
+                    passes,
+                    last: e.to_string(),
+                });
+            }
             if matches!(e.kind(), Error::Fenced { .. } | Error::ChunkLost { .. }) {
                 return;
             }
@@ -1804,10 +1858,14 @@ impl Inner {
         };
         let keys = p.keys().clone();
         let (done, ()) = futures::join!(p.finish(), self.put_change_list(&tree, size, &packed, &keys));
-        done?;
+        let kept = |e: Error| {
+            self.keep_landed(&p);
+            e
+        };
+        done.map_err(kept)?;
         let packed_at = Instant::now();
         self.up.lock().publishing = packed;
-        self.persist().await?;
+        self.persist().await.map_err(kept)?;
         let pos = self.log_pos(seq);
         let r = Ref {
             size,
@@ -1829,11 +1887,11 @@ impl Inner {
                     self.notify();
                     return Err(Error::Shared(e));
                 }
-                return Err(e);
+                return Err(kept(e));
             }
         };
         let stats = p.stats();
-        self.cache.set_stored_all(p.added(), self.uploads);
+        self.mark_published(&p);
         record_learned(dedup.as_ref(), learner.as_ref(), &p).await;
         drop(p);
         pin.finish(|| {
@@ -1867,6 +1925,21 @@ impl Inner {
         Ok(())
     }
 
+    /// Lets later passes of this open refer to what `p`, a pass that did not publish, stored.
+    fn keep_landed(&self, p: &Packer) {
+        let mut unpublished = self.unpublished.lock();
+        let mut all = HashMap::clone(&unpublished);
+        all.extend(p.landed());
+        *unpublished = Arc::new(all);
+    }
+
+    /// Records where the store has the objects of `p`, a pass that published.
+    fn mark_published(&self, p: &Packer) {
+        self.cache.set_stored_all(p.added(), self.uploads);
+        self.cache.set_stored_all(&p.reused(), self.uploads);
+        *self.unpublished.lock() = Arc::default();
+    }
+
     fn packer(
         &self,
         dedup: Option<Arc<Dedup>>,
@@ -1880,6 +1953,7 @@ impl Inner {
             SEG_MAX,
         )
         .with_stored(Arc::clone(&self.cache), self.uploads)
+        .with_unpublished(Arc::clone(&self.unpublished.lock()))
         .with_dedup(dedup, prepared)
         .with_gate(Arc::clone(&self.gate))
         .with_learner(learner)
@@ -2107,6 +2181,209 @@ mod tests {
         }
         after.checkpoint().await.unwrap();
         after.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_returns_when_a_later_root_is_published_first() {
+        let (ports, store, _) = sim::ports(4);
+        branch(&ports, "main").await;
+        let v = Volume::open(&ports, host(&ports, "/a").await, Path::new("/a"), "main")
+            .await
+            .unwrap();
+        store.set_latency(Duration::from_secs(5));
+        v.write_at(&data(1, 300_000), 0).await.unwrap();
+        v.flush().await.unwrap();
+        tokio::time::sleep(UPLOAD_EVERY + Duration::from_secs(1)).await;
+        assert_eq!(v.inner.up.lock().passes, 0, "no upload pass has finished yet");
+        v.write_at(&data(2, 4096), 1 << 20).await.unwrap();
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            v.write_at(&data(3, 4096), 2 << 20).await.unwrap();
+            v.flush().await.unwrap();
+        };
+        let (done, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(3600), v.checkpoint()),
+            later
+        );
+        done.expect("the pass after the one in flight publishes a later root, which holds the writes before the checkpoint")
+            .unwrap();
+        assert!(!v.published().loc.is_pending());
+        assert_eq!(v.published(), v.root(), "the store has every write");
+        v.close().await;
+    }
+
+    fn noise(seed: u64, n: usize) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    fn segments(store: &SimStore) -> usize {
+        store
+            .keys(pando_format::keys::SEGMENTS)
+            .iter()
+            .filter_map(|k| pando_format::keys::parse_segment(k.rsplit('/').next()?))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    async fn upload_after_one_failed_call(op: StoreOp) -> (usize, usize) {
+        let (ports, store, _) = sim::ports(5);
+        branch(&ports, "main").await;
+        let v = Volume::open(&ports, host(&ports, "/a").await, Path::new("/a"), "main")
+            .await
+            .unwrap();
+        let n = 5 * SEG_MAX;
+        v.write_at(&noise(7, n), 0).await.unwrap();
+        v.flush().await.unwrap();
+        store.inject(Fault {
+            op,
+            applied: false,
+            permanent: false,
+        });
+        v.checkpoint().await.unwrap();
+        assert!(v.upload_failures().is_none(), "the uploads succeed again");
+        v.close().await;
+        let other = Volume::open_logged(
+            &ports,
+            host(&ports, "/b").await,
+            Path::new("/b"),
+            "main",
+            LogMode::Off,
+        )
+        .await
+        .unwrap();
+        assert!(
+            read(&other, 0, n).await == noise(7, n),
+            "another host reads every byte from the store"
+        );
+        other.close().await;
+        (segments(&store), n / SEG_MAX)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_with_a_failed_segment_keeps_the_segments_it_stored() {
+        let (put, data) = upload_after_one_failed_call(StoreOp::Create).await;
+        assert!(
+            put <= data + 3,
+            "{put} segments went up for {data} segments of data: the pass after the failed one sent it all again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_goes_before_the_backlogs_of_other_branches_on_the_host() {
+        let (ports, store, _) = sim::ports(5);
+        let c = host(&ports, "/a").await;
+        let mut busy = Vec::new();
+        for n in 0..9u8 {
+            let name = format!("busy{n}");
+            branch(&ports, &name).await;
+            let v = Volume::open(&ports, Arc::clone(&c), Path::new("/a"), &name)
+                .await
+                .unwrap();
+            busy.push(v);
+        }
+        branch(&ports, "main").await;
+        let main = Volume::open(&ports, Arc::clone(&c), Path::new("/a"), "main")
+            .await
+            .unwrap();
+        store.set_latency_under(pando_format::keys::SEGMENTS, Duration::from_secs(10));
+        store.set_answering(false);
+        for (n, v) in (0u64..).zip(&busy) {
+            v.write_at(&noise(n, 3 * SEG_MAX), 0).await.unwrap();
+            v.flush().await.unwrap();
+        }
+        tokio::time::sleep(UPLOAD_EVERY + Duration::from_secs(60)).await;
+        main.write_at(&noise(99, SEG_MAX / 2), 0).await.unwrap();
+        let checkpoint = tokio::spawn(async move {
+            main.checkpoint().await.unwrap();
+            main
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let t0 = Instant::now();
+        store.set_answering(true);
+        let main = checkpoint.await.unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(25),
+            "the checkpoint of main took {:?}: its segment waited behind those of the busy branches",
+            t0.elapsed()
+        );
+        for v in &busy {
+            v.checkpoint().await.unwrap();
+            v.close().await;
+        }
+        main.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_after_a_failed_pass_survives_a_crash_and_gc_of_its_segments() {
+        let (ports, store, _) = sim::ports(5);
+        branch(&ports, "main").await;
+        let v = Volume::open(&ports, host(&ports, "/a").await, Path::new("/a"), "main")
+            .await
+            .unwrap();
+        let n = 2 * SEG_MAX;
+        v.write_at(&noise(7, n), 0).await.unwrap();
+        v.flush().await.unwrap();
+        for _ in 0..1000 {
+            store.inject(Fault {
+                op: StoreOp::Update,
+                applied: false,
+                permanent: false,
+            });
+        }
+        while v.upload_failures().is_none() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        v.write_at(&noise(7, n), n as u64).await.unwrap();
+        v.flush().await.unwrap();
+        v.kill().await;
+        drop(v);
+        store.clear_faults();
+        store.refuse(StoreOp::Create);
+        let v = Volume::open(&ports, host(&ports, "/a").await, Path::new("/a"), "main")
+            .await
+            .unwrap();
+        let opts = crate::gc::GcOptions {
+            delete: true,
+            keep_young: Duration::ZERO,
+            ..crate::gc::GcOptions::default()
+        };
+        crate::gc::collect(&host(&ports, "/g").await, ports.clock.as_ref(), &opts)
+            .await
+            .unwrap();
+        store.accept();
+        v.checkpoint().await.unwrap();
+        v.close().await;
+        let other = Volume::open_logged(
+            &ports,
+            host(&ports, "/b").await,
+            Path::new("/b"),
+            "main",
+            LogMode::Off,
+        )
+        .await
+        .unwrap();
+        assert!(
+            read(&other, n as u64, n).await == noise(7, n),
+            "another host reads the second write from the store"
+        );
+        other.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_whose_ref_update_failed_keeps_its_segments() {
+        let (put, data) = upload_after_one_failed_call(StoreOp::Update).await;
+        assert!(
+            put <= data + 3,
+            "{put} segments went up for {data} segments of data: the pass after the failed one sent it all again"
+        );
     }
 
     #[tokio::test(start_paused = true)]

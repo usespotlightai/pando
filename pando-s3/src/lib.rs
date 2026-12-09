@@ -34,8 +34,8 @@ use pando_engine::ports::{Object, ObjectInfo, Store, StoreError, Version};
 use pando_format::keys;
 use tokio::sync::{OnceCell, oneshot};
 
-/// The longest one request may take. A segment PUT shares the uplink with the other PUTs in
-/// flight, so on a slow link it takes minutes.
+/// The longest one request may take. The host bounds the segment PUTs in flight so that each
+/// takes seconds on any link; reads on a device wait on GETs, so it stays short.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// The longest a connection to the store may take to open, so a store that does not answer
 /// fails each try quickly and the engine's retries and waits apply.

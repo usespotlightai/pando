@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 /// The largest request head and body taken.
@@ -31,6 +32,31 @@ pub(crate) struct Request {
 pub(crate) struct Answer {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
+}
+
+/// Whether the client of a request still waits for its answer.
+#[derive(Clone, Debug)]
+pub(crate) struct Caller(watch::Receiver<bool>);
+
+impl Caller {
+    /// A caller, and what tells it its client has left.
+    pub(crate) fn new() -> (watch::Sender<bool>, Caller) {
+        let (tx, rx) = watch::channel(false);
+        (tx, Caller(rx))
+    }
+
+    /// Whether the client has closed its connection.
+    pub(crate) fn gone(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once the client has closed its connection; never when nothing will say so.
+    pub(crate) async fn left(&self) {
+        let mut rx = self.0.clone();
+        if rx.wait_for(|gone| *gone).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Reads one request from `r`.
@@ -96,10 +122,11 @@ pub(crate) async fn write_answer(w: &mut (impl AsyncWrite + Unpin), a: &Answer) 
 }
 
 /// Answers every request on `l` with `handle`, each on its own task, until `stop` resolves; then
-/// waits for the requests in progress.
+/// waits for the requests in progress. The [`Caller`] given with a request says once its client
+/// has closed the connection; the answer to such a request is not written.
 pub(crate) async fn serve<H, F>(l: UnixListener, handle: H, stop: impl Future<Output = ()>)
 where
-    H: Fn(Request) -> F + Send + Sync + 'static,
+    H: Fn(Request, Caller) -> F + Send + Sync + 'static,
     F: Future<Output = Answer> + Send + 'static,
 {
     let handle = Arc::new(handle);
@@ -137,8 +164,24 @@ where
                 }
                 Err(_) => return,
             };
-            let a = handle(req).await;
-            if let Err(e) = write_answer(&mut c, &a).await {
+            let (left, caller) = Caller::new();
+            let (mut rd, mut wr) = c.split();
+            let work = handle(req, caller);
+            tokio::pin!(work);
+            let mut here = true;
+            let mut extra = [0u8; 64];
+            let a = loop {
+                tokio::select! {
+                    a = &mut work => break a,
+                    n = rd.read(&mut extra), if here => {
+                        if !matches!(n, Ok(n) if n > 0) {
+                            here = false;
+                            left.send_replace(true);
+                        }
+                    }
+                }
+            };
+            if here && let Err(e) = write_answer(&mut wr, &a).await {
                 eprintln!("answer: {e}");
             }
         });
@@ -232,7 +275,7 @@ mod tests {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve(
             l,
-            |r: Request| async move {
+            |r: Request, _: Caller| async move {
                 Answer {
                     status: 200,
                     body: [r.path.as_bytes(), b" ", &r.body].concat(),
@@ -245,6 +288,43 @@ mod tests {
         let a = call(&socket, "/Plugin.Activate", b"{}").await.unwrap();
         assert_eq!(a.status, 200);
         assert_eq!(a.body, b"/Plugin.Activate {}");
+        stop.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_handler_learns_that_its_client_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("p.sock");
+        let l = UnixListener::bind(&socket).unwrap();
+        let (saw, mut seen) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(
+            l,
+            move |_: Request, c: Caller| {
+                let saw = saw.clone();
+                async move {
+                    c.left().await;
+                    let _ = saw.send(c.gone());
+                    Answer {
+                        status: 200,
+                        body: b"{}".to_vec(),
+                    }
+                }
+            },
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let mut c = UnixStream::connect(&socket).await.unwrap();
+        c.write_all(b"POST /VolumeDriver.Mount HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        drop(c);
+        let got = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+            .await
+            .unwrap();
+        assert_eq!(got, Some(true));
         stop.send(()).unwrap();
         server.await.unwrap();
     }
