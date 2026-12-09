@@ -177,8 +177,12 @@ store, the branch, and the device while the volume is attached.
 
 **Mount and unmount.** The first container that mounts a volume attaches its branch and mounts
 it under `/var/lib/pando-volume/mnt`. When the last one lets go, the plugin unmounts it and
-detaches it, which publishes the branch. `docker volume rm` waits for that publish to end:
-until then Docker reports the volume in use, so a retry finishes the remove. The remove deletes
+detaches it, which publishes the branch. A mount that waits for a checkpoint or a publish of
+the same volume stops when Docker stops waiting for it, and a mount that ends after that is
+undone, so a timed-out mount leaves no mount behind. `docker volume rm` never waits for a
+publish: while one runs, Docker reports the volume in use, so a retry finishes the remove.
+Docker removes only a volume no container refers to, so the remove also unmounts and publishes
+a volume that is still recorded as mounted, and a retry then removes it. The remove deletes
 the branch from the store when the plugin made it, from `from`, `checkpoint` or `size`; a
 branch the store held before the volume stays, as do checkpoints. `docker volume inspect` shows
 which in `remove_deletes_branch`.
