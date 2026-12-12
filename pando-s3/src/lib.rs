@@ -666,10 +666,54 @@ fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// Tries of a read that the store answers with a conflict.
+const CONFLICT_TRIES: u32 = 5;
+
+/// The pause after the first conflict; each later pause is twice the one before.
+const CONFLICT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Whether the store answered `e` with 409 Conflict, which S3-compatible stores answer for a
+/// request that conflicts with another in progress. `object_store` reports it as
+/// [`object_store::Error::AlreadyExists`], as it does a create that found an object; only the
+/// create's error has the store's failed precondition as its source.
+fn conflicted(e: &object_store::Error) -> bool {
+    let object_store::Error::AlreadyExists { source, .. } = e else {
+        return false;
+    };
+    !matches!(
+        source.downcast_ref::<object_store::Error>(),
+        Some(object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. })
+    )
+}
+
+/// Runs `read` again, after a pause that doubles each time, while the store answers it with a
+/// conflict, which `object_store` does not retry. A list that conflicts fails as
+/// [`object_store::Error::Generic`], which [`map_err`] already makes transient.
+async fn reading<T, F, R>(read: F) -> object_store::Result<T>
+where
+    F: Fn() -> R,
+    R: Future<Output = object_store::Result<T>>,
+{
+    let mut tries = 1;
+    loop {
+        match read().await {
+            Err(e) if conflicted(&e) && tries < CONFLICT_TRIES => {
+                tokio::time::sleep(CONFLICT_PAUSE * 2u32.pow(tries - 1)).await;
+                tries += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
 fn map_err(key: &str, e: object_store::Error) -> StoreError {
     let key = key.to_string();
     match e {
         object_store::Error::NotFound { .. } => StoreError::NotFound { key },
+        e @ object_store::Error::AlreadyExists { .. } if conflicted(&e) => StoreError::Transient {
+            key,
+            source: Box::new(e),
+        },
         object_store::Error::AlreadyExists { .. } => StoreError::AlreadyExists { key },
         object_store::Error::Precondition { .. } => StoreError::PreconditionFailed { key },
         e @ object_store::Error::Generic { .. } if !refused(&e) => StoreError::Transient {
@@ -695,23 +739,18 @@ fn map_err(key: &str, e: object_store::Error) -> StoreError {
 #[async_trait]
 impl Store for S3Store {
     async fn get(&self, key: &str) -> Result<Object, StoreError> {
-        let r = self
-            .inner
-            .get(key)
-            .await?
-            .get(&self.path(key))
-            .await
-            .map_err(|e| map_err(key, e))?;
+        let client = self.inner.get(key).await?;
+        let path = self.path(key);
+        let r = reading(|| client.get(&path)).await.map_err(|e| map_err(key, e))?;
         let version = Version(r.meta.e_tag.clone().unwrap_or_default());
         let body = r.bytes().await.map_err(|e| map_err(key, e))?;
         Ok(Object { body, version })
     }
 
     async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, StoreError> {
-        self.inner
-            .get(key)
-            .await?
-            .get_range(&self.path(key), range)
+        let client = self.inner.get(key).await?;
+        let path = self.path(key);
+        reading(|| client.get_range(&path, range.clone()))
             .await
             .map_err(|e| map_err(key, e))
     }
@@ -721,11 +760,9 @@ impl Store for S3Store {
             range: Some(GetRange::Suffix(n)),
             ..Default::default()
         };
-        let r = self
-            .inner
-            .get(key)
-            .await?
-            .get_opts(&self.path(key), opts)
+        let client = self.inner.get(key).await?;
+        let path = self.path(key);
+        let r = reading(|| client.get_opts(&path, opts.clone()))
             .await
             .map_err(|e| map_err(key, e))?;
         let size = r.meta.size;
@@ -1298,6 +1335,62 @@ mod tests {
         for secret in ["AKIDEXAMPLE", "s3cr3t", "session"] {
             assert!(!d.contains(secret), "{d}");
         }
+    }
+
+    const CONFLICT: &str = "<Error><Code>OperationAborted</Code><Message>A conflicting conditional operation is currently in progress against this resource.</Message></Error>";
+
+    #[tokio::test]
+    async fn a_read_answered_with_a_conflict_is_tried_again_and_stays_transient() {
+        let (s, seen) = answering("409 Conflict", CONFLICT).await;
+        let e = s.get("checkpoints/c").await.unwrap_err();
+        assert!(matches!(e, StoreError::Transient { .. }), "{e}");
+        assert!(e.to_string().contains("OperationAborted"), "{e}");
+        assert_eq!(seen.load(Ordering::SeqCst), CONFLICT_TRIES as usize);
+        let e = s.list("checkpoints").await.unwrap_err();
+        assert!(matches!(e, StoreError::Transient { .. }), "{e}");
+        assert_eq!(seen.load(Ordering::SeqCst), CONFLICT_TRIES as usize + 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_conflicts_once_returns_the_object() {
+        let answered = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&answered);
+        let (addr, _) = serving(Box::new(move |_| {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                ("409 Conflict", CONFLICT.into())
+            } else {
+                ("200 OK", "body".into())
+            }
+        }))
+        .await;
+        let s = store_at(
+            addr,
+            Credentials::Keys {
+                access_key_id: "id".into(),
+                secret_access_key: "secret".into(),
+                session_token: None,
+            },
+        );
+        let o = s.get("checkpoints/c").await.unwrap();
+        assert_eq!(o.body, Bytes::from_static(b"body"));
+        assert_eq!(answered.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_create_answered_with_a_conflict_is_transient_and_one_that_found_an_object_exists() {
+        let (s, seen) = answering("409 Conflict", CONFLICT).await;
+        let e = s
+            .create("checkpoints/c", Bytes::from_static(b"v"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Transient { .. }), "{e}");
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "a write is not tried again here");
+        let (s, _) = answering("412 Precondition Failed", "").await;
+        let e = s
+            .create("checkpoints/c", Bytes::from_static(b"v"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::AlreadyExists { .. }), "{e}");
     }
 
     #[test]
