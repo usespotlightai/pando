@@ -181,6 +181,9 @@ type Built = Result<Backend, String>;
 struct Backend {
     store: Arc<dyn ObjectStore>,
     deletes: Option<ConditionalDeletes>,
+    /// Whether `store` is reached over HTTP, where `object_store` reports a 409 Conflict as
+    /// [`object_store::Error::AlreadyExists`].
+    http: bool,
 }
 
 /// Sends `DeleteObject` with `If-Match`, presigned with the store's credentials and sent over
@@ -201,10 +204,6 @@ struct Client {
 }
 
 impl Client {
-    async fn get(&self, key: &str) -> Result<&Arc<dyn ObjectStore>, StoreError> {
-        Ok(&self.backend(key).await?.store)
-    }
-
     async fn backend(&self, key: &str) -> Result<&Backend, StoreError> {
         let built = self
             .ready
@@ -286,6 +285,7 @@ impl S3Store {
                         Ok(Backend {
                             store: Arc::new(s.clone()),
                             deletes: Some(ConditionalDeletes { signer: s, http }),
+                            http: true,
                         })
                     })
                     .map_err(|e| map_err(&bucket, e).to_string());
@@ -313,6 +313,7 @@ impl S3Store {
                 ready: OnceCell::new_with(Some(Ok(Backend {
                     store: inner,
                     deletes: None,
+                    http: false,
                 }))),
                 building: Mutex::new(None),
             },
@@ -344,13 +345,12 @@ impl S3Store {
             mode,
             ..Default::default()
         };
-        let r = self
-            .inner
-            .get(key)
-            .await?
+        let backend = self.inner.backend(key).await?;
+        let r = backend
+            .store
             .put_opts(&self.path(key), PutPayload::from(body), opts)
             .await
-            .map_err(|e| map_err(key, e))?;
+            .map_err(|e| backend.map_err(key, e))?;
         Ok(Version(r.e_tag.unwrap_or_default()))
     }
 }
@@ -666,6 +666,60 @@ fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// Tries of a read that the store answers with a conflict.
+const CONFLICT_TRIES: u32 = 5;
+
+/// The pause after the first conflict; each later pause is twice the one before.
+const CONFLICT_PAUSE: Duration = Duration::from_millis(100);
+
+impl Backend {
+    /// Whether the store answered `e` with 409 Conflict, which S3-compatible stores answer for
+    /// a request that conflicts with another in progress. Over HTTP, `object_store` reports it
+    /// as [`object_store::Error::AlreadyExists`], as it does a create that found an object;
+    /// only the create's error has the store's failed precondition as its source. Other
+    /// backends report only an object found.
+    fn conflicted(&self, e: &object_store::Error) -> bool {
+        let object_store::Error::AlreadyExists { source, .. } = e else {
+            return false;
+        };
+        self.http
+            && !matches!(
+                source.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. })
+            )
+    }
+
+    /// Runs `read` again, after a pause that doubles each time, while the store answers it with
+    /// a conflict, which `object_store` does not retry. A list that conflicts fails as
+    /// [`object_store::Error::Generic`], which [`map_err`] already makes transient.
+    async fn reading<T, F, R>(&self, read: F) -> object_store::Result<T>
+    where
+        F: Fn() -> R,
+        R: Future<Output = object_store::Result<T>>,
+    {
+        let mut tries = 1;
+        loop {
+            match read().await {
+                Err(e) if self.conflicted(&e) && tries < CONFLICT_TRIES => {
+                    tokio::time::sleep(CONFLICT_PAUSE * 2u32.pow(tries - 1)).await;
+                    tries += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn map_err(&self, key: &str, e: object_store::Error) -> StoreError {
+        if self.conflicted(&e) {
+            return StoreError::Transient {
+                key: key.to_string(),
+                source: Box::new(e),
+            };
+        }
+        map_err(key, e)
+    }
+}
+
 fn map_err(key: &str, e: object_store::Error) -> StoreError {
     let key = key.to_string();
     match e {
@@ -695,25 +749,24 @@ fn map_err(key: &str, e: object_store::Error) -> StoreError {
 #[async_trait]
 impl Store for S3Store {
     async fn get(&self, key: &str) -> Result<Object, StoreError> {
-        let r = self
-            .inner
-            .get(key)
-            .await?
-            .get(&self.path(key))
+        let backend = self.inner.backend(key).await?;
+        let path = self.path(key);
+        let r = backend
+            .reading(|| backend.store.get(&path))
             .await
-            .map_err(|e| map_err(key, e))?;
+            .map_err(|e| backend.map_err(key, e))?;
         let version = Version(r.meta.e_tag.clone().unwrap_or_default());
-        let body = r.bytes().await.map_err(|e| map_err(key, e))?;
+        let body = r.bytes().await.map_err(|e| backend.map_err(key, e))?;
         Ok(Object { body, version })
     }
 
     async fn get_range(&self, key: &str, range: Range<u64>) -> Result<Bytes, StoreError> {
-        self.inner
-            .get(key)
-            .await?
-            .get_range(&self.path(key), range)
+        let backend = self.inner.backend(key).await?;
+        let path = self.path(key);
+        backend
+            .reading(|| backend.store.get_range(&path, range.clone()))
             .await
-            .map_err(|e| map_err(key, e))
+            .map_err(|e| backend.map_err(key, e))
     }
 
     async fn get_tail(&self, key: &str, n: u64) -> Result<(Bytes, u64), StoreError> {
@@ -721,15 +774,14 @@ impl Store for S3Store {
             range: Some(GetRange::Suffix(n)),
             ..Default::default()
         };
-        let r = self
-            .inner
-            .get(key)
-            .await?
-            .get_opts(&self.path(key), opts)
+        let backend = self.inner.backend(key).await?;
+        let path = self.path(key);
+        let r = backend
+            .reading(|| backend.store.get_opts(&path, opts.clone()))
             .await
-            .map_err(|e| map_err(key, e))?;
+            .map_err(|e| backend.map_err(key, e))?;
         let size = r.meta.size;
-        let body = r.bytes().await.map_err(|e| map_err(key, e))?;
+        let body = r.bytes().await.map_err(|e| backend.map_err(key, e))?;
         Ok((body, size))
     }
 
@@ -750,10 +802,9 @@ impl Store for S3Store {
     }
 
     async fn list(&self, dir: &str) -> Result<Vec<ObjectInfo>, StoreError> {
-        let mut out: Vec<ObjectInfo> = self
-            .inner
-            .get(dir)
-            .await?
+        let backend = self.inner.backend(dir).await?;
+        let mut out: Vec<ObjectInfo> = backend
+            .store
             .list(Some(&self.path(dir.trim_end_matches('/'))))
             .map_ok(|m| ObjectInfo {
                 key: self.relative(&m.location),
@@ -762,15 +813,16 @@ impl Store for S3Store {
             })
             .try_collect()
             .await
-            .map_err(|e| map_err(dir, e))?;
+            .map_err(|e| backend.map_err(dir, e))?;
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        match self.inner.get(key).await?.delete(&self.path(key)).await {
+        let backend = self.inner.backend(key).await?;
+        match backend.store.delete(&self.path(key)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(map_err(key, e)),
+            Err(e) => Err(backend.map_err(key, e)),
         }
     }
 
@@ -787,16 +839,17 @@ impl Store for S3Store {
     async fn keeps_versions(&self) -> Result<bool, StoreError> {
         let key = keys::VERSIONS;
         let path = self.path(key);
-        let client = self.inner.get(key).await?;
-        match client.head(&path).await {
+        let backend = self.inner.backend(key).await?;
+        match backend.store.head(&path).await {
             Ok(m) if m.version.as_deref().is_some_and(names_a_version) => return Ok(true),
             Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(map_err(key, e)),
+            Err(e) => return Err(backend.map_err(key, e)),
         }
-        let r = client
+        let r = backend
+            .store
             .put(&path, PutPayload::new())
             .await
-            .map_err(|e| map_err(key, e))?;
+            .map_err(|e| backend.map_err(key, e))?;
         Ok(r.version.as_deref().is_some_and(names_a_version))
     }
 }
@@ -1298,6 +1351,73 @@ mod tests {
         for secret in ["AKIDEXAMPLE", "s3cr3t", "session"] {
             assert!(!d.contains(secret), "{d}");
         }
+    }
+
+    const CONFLICT: &str = "<Error><Code>OperationAborted</Code><Message>A conflicting conditional operation is currently in progress against this resource.</Message></Error>";
+
+    #[tokio::test]
+    async fn a_read_answered_with_a_conflict_is_tried_again_and_stays_transient() {
+        let (s, seen) = answering("409 Conflict", CONFLICT).await;
+        let e = s.get("checkpoints/c").await.unwrap_err();
+        assert!(matches!(e, StoreError::Transient { .. }), "{e}");
+        assert!(e.to_string().contains("OperationAborted"), "{e}");
+        assert_eq!(seen.load(Ordering::SeqCst), CONFLICT_TRIES as usize);
+        let e = s.list("checkpoints").await.unwrap_err();
+        assert!(matches!(e, StoreError::Transient { .. }), "{e}");
+        assert_eq!(seen.load(Ordering::SeqCst), CONFLICT_TRIES as usize + 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_conflicts_once_returns_the_object() {
+        let answered = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&answered);
+        let (addr, _) = serving(Box::new(move |_| {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                ("409 Conflict", CONFLICT.into())
+            } else {
+                ("200 OK", "body".into())
+            }
+        }))
+        .await;
+        let s = store_at(
+            addr,
+            Credentials::Keys {
+                access_key_id: "id".into(),
+                secret_access_key: "secret".into(),
+                session_token: None,
+            },
+        );
+        let o = s.get("checkpoints/c").await.unwrap();
+        assert_eq!(o.body, Bytes::from_static(b"body"));
+        assert_eq!(answered.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_create_answered_with_a_conflict_is_transient_and_one_that_found_an_object_exists() {
+        let (s, seen) = answering("409 Conflict", CONFLICT).await;
+        let e = s
+            .create("checkpoints/c", Bytes::from_static(b"v"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Transient { .. }), "{e}");
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "a write is not tried again here");
+        let (s, _) = answering("412 Precondition Failed", "").await;
+        let e = s
+            .create("checkpoints/c", Bytes::from_static(b"v"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::AlreadyExists { .. }), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_create_over_a_backend_without_http_that_found_an_object_exists() {
+        let s = S3Store::over(Arc::new(object_store::memory::InMemory::new()), "p");
+        s.create("checkpoints/c", Bytes::from_static(b"v")).await.unwrap();
+        let e = s
+            .create("checkpoints/c", Bytes::from_static(b"w"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::AlreadyExists { .. }), "{e}");
     }
 
     #[test]

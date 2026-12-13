@@ -18,7 +18,7 @@ pando-engine.workspace = true
 pando-format.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "sync"] }
+tokio = { workspace = true, features = ["fs", "sync", "time"] }
 parking_lot.workspace = true
 
 [dev-dependencies]
