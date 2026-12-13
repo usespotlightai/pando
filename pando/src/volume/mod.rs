@@ -65,6 +65,14 @@ const CONTROL_SOCKET: &str = "/run/pando-volume/control.sock";
 const PUBLISH_WAIT: &str = "24h";
 /// How often the plugin checks that each mounted volume is still attached.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
+
+/// How long a request waits for the `pando serve` of its store while no daemon serves its
+/// socket, as while `install.sh --restart` drains the old daemon and starts the new one.
+/// Docker gives a volume create or mount two minutes.
+const SERVE_WAIT: Duration = Duration::from_secs(90);
+
+/// How often a waiting request tries the store's daemon again.
+const SERVE_RETRY: Duration = Duration::from_secs(1);
 /// How often an attach that finds the device's daemon alive tries again, `WATCH_EVERY` apart.
 const ATTACH_TRIES: u32 = 30;
 
@@ -594,12 +602,42 @@ impl<H: Host> Plugin<H> {
         }
     }
 
+    /// Sends `args` to the `pando serve` of `store`. While no daemon serves it, waits up to
+    /// [`SERVE_WAIT`] if a volume of this plugin is on `store`: its daemon ran here before.
     async fn send(&self, store: &str, args: &[&OsStr]) -> Result<H::Answers> {
-        let socket = self.serve_socket(store)?;
-        self.host
-            .send(&socket, args)
+        let known = self
+            .records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|r| r.store == store);
+        self.send_within(store, args, if known { SERVE_WAIT } else { Duration::ZERO })
             .await
-            .with_context(|| format!("store {store}: is pando-serve@{store}.service running?"))
+    }
+
+    async fn send_within(&self, store: &str, args: &[&OsStr], wait: Duration) -> Result<H::Answers> {
+        let socket = self.serve_socket(store)?;
+        let until = tokio::time::Instant::now() + wait;
+        let mut waited = false;
+        loop {
+            match self.host.send(&socket, args).await {
+                Err(e) if not_served(&e) && tokio::time::Instant::now() < until => {
+                    if !waited {
+                        eprintln!(
+                            "store {store}: no pando serve answers on {}; waiting up to {}s for it",
+                            socket.display(),
+                            wait.as_secs()
+                        );
+                        waited = true;
+                    }
+                    tokio::time::sleep(SERVE_RETRY).await;
+                }
+                r => {
+                    return r
+                        .with_context(|| format!("store {store}: is pando-serve@{store}.service running?"));
+                }
+            }
+        }
     }
 
     /// Whether `store` holds branch `name`.
@@ -711,7 +749,11 @@ impl<H: Host> Plugin<H> {
             return false;
         };
         let Ok(mut req) = self
-            .send(&r.store, &["status".as_ref(), how.as_os_str(), at.as_os_str()])
+            .send_within(
+                &r.store,
+                &["status".as_ref(), how.as_os_str(), at.as_os_str()],
+                Duration::ZERO,
+            )
             .await
         else {
             return false;
@@ -1166,6 +1208,18 @@ impl<H: Host> Plugin<H> {
     }
 }
 
+/// Whether `e` says that no daemon serves the socket: it is not there, or nothing listens on it.
+fn not_served(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+        })
+}
+
 /// The error of a command that exited with `code`: the message of its `error` event, and the
 /// kind its exit status gives.
 fn failed(code: u8, events: &[Value], args: &[&OsStr]) -> anyhow::Error {
@@ -1222,6 +1276,9 @@ mod tests {
         mounted: BTreeSet<PathBuf>,
         formatted: BTreeSet<PathBuf>,
         ran: Vec<String>,
+        /// The next sends that find no daemon, and how each fails.
+        unserved: u32,
+        unserved_as: Option<std::io::ErrorKind>,
     }
 
     impl Answers for VecDeque<Answered> {
@@ -1244,6 +1301,16 @@ mod tests {
         type Answers = VecDeque<Answered>;
 
         async fn send(&self, _: &Path, args: &[&OsStr]) -> Result<VecDeque<Answered>> {
+            {
+                let mut st = self.state();
+                if st.unserved > 0 {
+                    st.unserved -= 1;
+                    let kind = st.unserved_as.unwrap_or(std::io::ErrorKind::NotFound);
+                    return Err(
+                        anyhow::Error::new(std::io::Error::from(kind)).context("connect to the daemon")
+                    );
+                }
+            }
             let a: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
             self.state().ran.push(a.join(" "));
             match a[0].as_str() {
@@ -1368,6 +1435,93 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A plugin with a volume on store `t`, whose next `sends` find no daemon, failing as `kind`.
+    async fn unserved(root: &Path, sends: u32, kind: std::io::ErrorKind) -> Arc<Plugin<Fake>> {
+        let p = start(root, Fake::default());
+        new_volume(&p, "before").await;
+        p.host.state().unserved = sends;
+        p.host.state().unserved_as = Some(kind);
+        p
+    }
+
+    fn opts(store: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([("store".into(), store.into()), ("size".into(), "64M".into())])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_create_waits_while_the_store_daemon_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = unserved(dir.path(), 30, std::io::ErrorKind::ConnectionRefused).await;
+        let began = tokio::time::Instant::now();
+
+        p.create("v", &opts("t"), &stays()).await.unwrap();
+
+        assert!(began.elapsed() >= SERVE_RETRY * 30, "{:?}", began.elapsed());
+        assert_eq!(
+            p.host
+                .state()
+                .ran
+                .iter()
+                .filter(|c| c.starts_with("init"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_create_fails_once_the_store_daemon_stays_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = unserved(dir.path(), u32::MAX, std::io::ErrorKind::NotFound).await;
+        let began = tokio::time::Instant::now();
+
+        let e = p.create("v", &opts("t"), &stays()).await.unwrap_err();
+
+        assert!(
+            format!("{e:#}").contains("is pando-serve@t.service running?"),
+            "{e:#}"
+        );
+        assert!(began.elapsed() >= SERVE_WAIT, "{:?}", began.elapsed());
+        assert!(
+            began.elapsed() < SERVE_WAIT + SERVE_RETRY * 2,
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_create_on_a_store_no_volume_uses_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = unserved(dir.path(), u32::MAX, std::io::ErrorKind::NotFound).await;
+        let began = tokio::time::Instant::now();
+
+        p.create("v", &opts("other"), &stays()).await.unwrap_err();
+
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_create_does_not_wait_out_a_daemon_it_may_not_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = unserved(dir.path(), 1, std::io::ErrorKind::PermissionDenied).await;
+        let began = tokio::time::Instant::now();
+
+        p.create("v", &opts("t"), &stays()).await.unwrap_err();
+
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_status_check_does_not_wait_for_the_store_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = unserved(dir.path(), u32::MAX, std::io::ErrorKind::NotFound).await;
+        let r = record(&p, "before").unwrap();
+        let began = tokio::time::Instant::now();
+
+        assert!(!p.serving(&r).await);
+
+        assert_eq!(began.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]
