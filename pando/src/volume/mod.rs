@@ -233,9 +233,11 @@ struct Record {
     /// an attach, cleared once a detach published the branch.
     #[serde(default)]
     attached: bool,
-    /// The mounts Docker holds of it, by the ID it gave each.
+    /// The mounts Docker holds of it, by the ID it gave each, once per `Mount`: Docker mounts a
+    /// running container's volumes again under the container's ID to copy files into it, and
+    /// unmounts them after, so an ID may hold more than one mount.
     #[serde(default)]
-    mounts: BTreeSet<String>,
+    mounts: Vec<String>,
 }
 
 /// Where a volume's branch came from.
@@ -832,7 +834,7 @@ impl<H: Host> Plugin<H> {
         if s.live.is_none() || !self.host.is_mountpoint(&self.mount_dir(&r.name)) {
             return Ok(false);
         }
-        r.mounts.insert(id.to_owned());
+        r.mounts.push(id.to_owned());
         self.save(&r)?;
         s.record = Some(r);
         Ok(true)
@@ -1016,7 +1018,7 @@ impl<H: Host> Driver for Plugin<H> {
             device: None,
             fuse: self.fuse,
             attached: false,
-            mounts: BTreeSet::new(),
+            mounts: Vec::new(),
         };
         let mut s = v.slot.lock().await;
         self.save(&r)?;
@@ -1103,7 +1105,9 @@ impl<H: Host> Driver for Plugin<H> {
         let last = {
             let mut s = v.slot.lock().await;
             let mut r = s.record.clone().with_context(|| format!("no volume {name}"))?;
-            r.mounts.remove(id);
+            if let Some(i) = r.mounts.iter().position(|m| m == id) {
+                r.mounts.swap_remove(i);
+            }
             self.save(&r)?;
             let last = r.mounts.is_empty() && s.live.is_some();
             s.record = Some(r);
@@ -1525,6 +1529,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_copy_into_a_running_container_keeps_its_volume_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(dir.path(), Fake::default());
+        new_volume(&p, "v").await;
+        let mnt = p.mount("v", "container", &stays()).await.unwrap();
+
+        assert_eq!(p.mount("v", "container", &stays()).await.unwrap(), mnt);
+        p.unmount("v", "container").await.unwrap();
+        settle(&p).await;
+
+        assert!(p.host.state().mounted.contains(&mnt) && !p.host.ran("detach"));
+        p.checkpoint("v", "c1", &stays()).await.unwrap();
+        assert!(p.host.ran("publish") && !p.host.ran("detach"));
+        p.unmount("v", "container").await.unwrap();
+        settle(&p).await;
+        assert!(p.host.state().mounted.is_empty() && p.host.ran("detach"));
+    }
+
+    #[tokio::test]
     async fn a_mount_that_docker_gave_up_on_behind_a_checkpoint_is_not_kept() {
         let dir = tempfile::tempdir().unwrap();
         let p = start(dir.path(), Fake::default());
@@ -1624,10 +1647,7 @@ mod tests {
         drop(first);
         let p = start(dir.path(), host);
         settle(&p).await;
-        assert_eq!(
-            record(&p, "v").unwrap().mounts,
-            BTreeSet::from(["lost".to_owned()])
-        );
+        assert_eq!(record(&p, "v").unwrap().mounts, vec!["lost".to_owned()]);
         let e = tokio::time::timeout(ANSWERS_WITHIN, p.remove("v"))
             .await
             .unwrap()
