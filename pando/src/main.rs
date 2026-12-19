@@ -26,7 +26,7 @@ use exit::Failure;
 use pando_engine::gc::{self, GcOptions};
 use pando_engine::store_format::{Access, check_format};
 use pando_engine::{Cache, Ports, Volume, base, branch};
-use pando_format::{Ref, StoreFormat, keys};
+use pando_format::StoreFormat;
 use serde_json::json;
 use serve::Out;
 use tokio::sync::{OnceCell, watch};
@@ -897,9 +897,7 @@ async fn collect(ports: &Ports, cache: &Arc<Cache>, opts: &GcOptions, out: &Out)
 }
 
 async fn refs(ports: &Ports, out: &Out) -> Result<()> {
-    for o in ports.store.list(keys::REFS).await? {
-        let name = o.key.strip_prefix(&format!("{}/", keys::REFS)).unwrap_or(&o.key);
-        let r = Ref::decode(&ports.store.get(&o.key).await?.body).with_context(|| format!("ref {name}"))?;
+    for (name, r) in branch::list_branches(ports).await? {
         let from = r.from.as_ref().map_or_default(|f| format!(" from {f}"));
         out.result(
             format!("{name} {} {} {}{from}", r.size, r.generation, r.root.hash.short()),
