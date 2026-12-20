@@ -233,7 +233,8 @@ device is at least 30 s old and no process holds `/dev/ublkcN`; until then it fa
 a device too.
 
 **Frontends.** The plugin uses a ublk device per volume, numbered from 4096 (`--first-device`)
-so that `pando-attach@` units keep the lower numbers. On a host without ublk it serves each
+so that `pando-attach@` units keep the lower numbers. A device another process adds first, as
+on machines that share one kernel, sends the attach on to the next free number. On a host without ublk it serves each
 volume from a file in a FUSE mount through a loop device (`--frontend fuse`). A FUSE mount ends
 when nothing holds its connection, so `pando serve` hands each one to systemd's file descriptor
 store (`FileDescriptorStoreMax=` in `pando-serve@.service`). systemd gives the connections to the
