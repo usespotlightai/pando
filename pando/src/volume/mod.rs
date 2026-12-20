@@ -1054,6 +1054,18 @@ impl<H: Host> Plugin<H> {
         }
     }
 
+    /// Attaches `r`, the live attach of `v`, again unless a daemon serves it, as after its
+    /// `pando serve` restarted and before the watch noticed: it waits for that daemon as
+    /// [`Plugin::ensure_attached`] does, and the watch attaches nothing meanwhile.
+    async fn serve_live(&self, v: &Volume, r: &Record) -> Result<()> {
+        let busy = v.slot.lock().await.live.as_ref().map(|l| Arc::clone(&l.busy));
+        let Some(busy) = busy else {
+            return Ok(());
+        };
+        let _busy = busy.lock().await;
+        self.ensure_attached(r).await
+    }
+
     /// Whether a live daemon serves `r`, as `pando status` finds it.
     async fn serving(&self, r: &Record) -> bool {
         let Ok([how, at]) = self.served(r) else {
@@ -1499,6 +1511,7 @@ impl<H: Host> Driver for Plugin<H> {
             if self.host.is_mountpoint(&mnt) {
                 self.host.tool("sync", &["-f".as_ref(), mnt.as_os_str()]).await?;
             }
+            self.serve_live(&v, &r).await?;
             let [how, at] = self.served(&r)?;
             self.run(
                 &r.store,
@@ -1731,6 +1744,11 @@ mod tests {
                 }
                 "delete" => {
                     st.branches.remove(&a[1]);
+                }
+                "publish" if !st.served.contains(&a[2]) => {
+                    let why = format!("connect to the daemon of {}; is it attached?", a[2]);
+                    let e = json!({"event": "error", "message": why}).to_string();
+                    return Ok(VecDeque::from([Answered::Out(e), Answered::Exit(1)]));
                 }
                 "attach" if st.held > 0 => {
                     st.held -= 1;
@@ -2250,6 +2268,38 @@ mod tests {
         assert_eq!(p.host.times("detach"), 1);
         assert_eq!(p.mount("v", "b", &stays()).await.unwrap(), p.mount_dir("v"));
         assert_eq!(p.host.times("attach"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_while_the_store_daemon_restarts_attaches_again_and_then_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(dir.path(), Fake::default());
+        new_volume(&p, "v").await;
+        p.mount("v", "a", &stays()).await.unwrap();
+        {
+            // `pando serve` restarted: its attaches drained, and it answers again within a
+            // second, before the watch looks.
+            let mut st = p.host.state();
+            st.served.clear();
+            st.unserved = 1;
+            st.ran.clear();
+        }
+
+        let e = p.checkpoint("v", "c1", &stays()).await.unwrap();
+
+        assert_eq!(e["checkpoint"], "c1");
+        let ran = p.host.state().ran.clone();
+        let at = |c: &str| ran.iter().position(|r| r.starts_with(c));
+        assert!(
+            ran.iter()
+                .any(|c| c.starts_with("attach") && c.ends_with("/dev/ublkb4096 --recover=auto")),
+            "{ran:?}"
+        );
+        assert!(
+            at("attach") < at("publish") && at("publish") < at("checkpoint"),
+            "{ran:?}"
+        );
+        assert!(!p.host.ran("detach"), "the volume stays mounted: {ran:?}");
     }
 
     #[tokio::test(start_paused = true)]
