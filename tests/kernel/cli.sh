@@ -153,7 +153,7 @@ recover_auto() {
 		fi
 		sleep 0.05
 	done
-	rc=timeout
+	rc="timeout"
 }
 
 C=/dev/ublkc${A#/dev/ublkb}
@@ -190,7 +190,7 @@ elif cc -O2 -o "$W/ublk-add" "$HERE/ublk-add.c" 2>"$W/cc.log" && "$W/ublk-add" "
 			"exit $rc: $(tail -2 "$W/stale.log" | tr '\n' ' ' || true)"
 	fi
 else
-	check "add a device and leave it unstarted" "$(tr '\n' ' ' <"$W/cc.log")"
+	check "add a device and leave it unstarted" "$(tr '\n' ' ' <"$W/cc.log" || true)"
 fi
 
 if [[ $fails != 0 ]]; then
