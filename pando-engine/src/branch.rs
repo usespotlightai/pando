@@ -247,6 +247,27 @@ pub async fn list(ports: &Ports) -> Result<Vec<String>> {
     Remote::new(Arc::clone(&ports.store)).list_refs().await
 }
 
+/// Every branch with its ref, in the store's listing order. A branch deleted between the listing and the read of its
+/// ref is left out, as [`list_checkpoints`] leaves out a checkpoint, so another host deleting a
+/// branch never fails the listing.
+pub async fn list_branches(ports: &Ports) -> Result<Vec<(String, Ref)>> {
+    let remote = Remote::new(Arc::clone(&ports.store));
+    let mut out = Vec::new();
+    for name in remote.list_refs().await? {
+        let read = remote.get_ref(&name).await.map_err(|e| {
+            if let Error::Format(f) = e {
+                Error::Corrupt(format!("ref {name}: {f}"))
+            } else {
+                e
+            }
+        })?;
+        if let Some((r, _)) = read {
+            out.push((name, r));
+        }
+    }
+    Ok(out)
+}
+
 fn no_branch(name: &str) -> Error {
     Error::Corrupt(format!("no branch {name}"))
 }
@@ -506,6 +527,26 @@ mod tests {
         new.close().await;
 
         assert_eq!(first_byte(&ports, &host(&ports, "/c").await, "foo").await, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_branch_deleted_while_the_branches_are_listed_is_left_out() {
+        let (ports, store, _) = sim::ports(10);
+        Volume::create(&ports, "kept", 1 << 20).await.unwrap();
+        Volume::create(&ports, "gone", 1 << 20).await.unwrap();
+        let key = pando_format::keys::reference("gone");
+        store.hold(sim::StoreOp::Get, &key);
+        let (listed, ()) = futures::join!(list_branches(&ports), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Store::delete(store.as_ref(), &key).await.unwrap();
+            store.release(sim::StoreOp::Get, &key);
+        });
+        let (kept, _) = Remote::new(Arc::clone(&ports.store))
+            .get_ref("kept")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(listed.unwrap(), [("kept".to_owned(), kept)]);
     }
 
     #[tokio::test(start_paused = true)]
