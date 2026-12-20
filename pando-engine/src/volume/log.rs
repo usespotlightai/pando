@@ -411,7 +411,7 @@ impl Inner {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
-                        "this writer has not taken branch {} after {TAKE_WAIT:?}, as while the store does not answer",
+                        "this writer has not taken branch {} after {TAKE_WAIT:?}; is the store answering?",
                         self.name
                     ),
                 )));
