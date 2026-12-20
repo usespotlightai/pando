@@ -415,7 +415,6 @@ mod linux {
             bail!("--images needs --dm");
         }
         let recover = takes_over(&a, id, &device, out).await?;
-        clear_publish_error(id)?;
         let t0 = Instant::now();
         let switch: Arc<dyn DeviceSwitch> = Arc::new(DmSwitch::new());
         let opts = options(&a, &store, recover);
@@ -438,6 +437,7 @@ mod linux {
                 return Err(e).with_context(|| format!("start {}", device.display()));
             }
         };
+        clear_publish_error(id, out);
         if let Err(e) = node_for(&Kernel, &device, recover).await {
             if let Err(ae) = fe.abort().await {
                 out.err(format!("stop {}: {ae}", device.display()));
@@ -857,13 +857,13 @@ mod linux {
         dir.join(format!("ublk{id}.publish-error"))
     }
 
-    /// Removes the publish error an earlier daemon of device `id` left.
-    fn clear_publish_error(id: u32) -> Result<()> {
+    /// Removes the publish error an earlier daemon of device `id` left, once this daemon
+    /// started the device, so that a device another process added keeps its daemon's.
+    fn clear_publish_error(id: u32, out: &Out) {
         let p = publish_error(Path::new(CONTROL_DIR), id);
         match std::fs::remove_file(&p) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("remove {}", p.display())),
+            Err(e) if e.kind() != ErrorKind::NotFound => out.err(format!("remove {}: {e}", p.display())),
+            _ => {}
         }
     }
 

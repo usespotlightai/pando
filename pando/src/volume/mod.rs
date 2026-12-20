@@ -150,7 +150,9 @@ pub(crate) struct PluginArgs {
     #[arg(long, value_enum, default_value_t = Frontend::Auto)]
     frontend: Frontend,
     /// The first ublk device number of the plugin's volumes; other attaches on the host keep
-    /// to lower numbers.
+    /// to lower numbers. Plugins that share a kernel, as `OrbStack` machines or containers on one
+    /// host do, each need a range of their own: a plugin takes a device of its range that a
+    /// crash left for its own.
     #[arg(long, default_value_t = 4096)]
     first_device: u32,
     /// How long a volume stays attached and mounted after its last unmount, so that a mount
@@ -909,20 +911,40 @@ impl<H: Host> Plugin<H> {
         {
             return id;
         }
-        let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        let taken: BTreeSet<u32> = records
-            .values()
-            .filter(|o| o.name != r.name)
-            .filter_map(|o| o.device)
-            .chain(reserved.iter().filter(|(n, _)| **n != r.name).map(|(_, id)| *id))
-            .chain(avoid.iter().copied())
-            .collect();
-        let id = (self.args.first_device..u32::MAX)
-            .find(|id| !taken.contains(id) && !self.host.ublk_exists(*id))
-            .unwrap_or(self.args.first_device);
-        reserved.insert(r.name.clone(), id);
-        id
+        let taken = |records: &BTreeMap<String, Record>, reserved: &BTreeMap<String, u32>| {
+            records
+                .values()
+                .filter(|o| o.name != r.name)
+                .filter_map(|o| o.device)
+                .chain(reserved.iter().filter(|(n, _)| **n != r.name).map(|(_, id)| *id))
+                .chain(avoid.iter().copied())
+                .collect::<BTreeSet<u32>>()
+        };
+        let lock = || {
+            (
+                self.records.lock().unwrap_or_else(PoisonError::into_inner),
+                self.reserved.lock().unwrap_or_else(PoisonError::into_inner),
+            )
+        };
+        let mut skip = {
+            let (records, reserved) = lock();
+            taken(&records, &reserved)
+        };
+        loop {
+            // The host is looked at without the locks; the choice is checked again under them.
+            let Some(id) = (self.args.first_device..u32::MAX)
+                .find(|id| !skip.contains(id) && !self.host.ublk_exists(*id))
+            else {
+                return self.args.first_device;
+            };
+            let (records, mut reserved) = lock();
+            let now = taken(&records, &reserved);
+            if !now.contains(&id) {
+                reserved.insert(r.name.clone(), id);
+                return id;
+            }
+            skip.extend(now);
+        }
     }
 
     /// The device or FUSE mount that serves `r`, as `attach`, `detach` and `status` name it.
@@ -1022,32 +1044,49 @@ impl<H: Host> Plugin<H> {
         }
     }
 
-    /// Attaches `r` on a ublk device of its own, as `r` was not attached, so neither a daemon nor
-    /// a write of its volume can be on the host. A device that is there already, though it was
-    /// free when [`Plugin::device_for`] chose it, is another process's: the attach moves on to
-    /// the next free one, up to [`DEVICE_TRIES`] devices, and leaves the volume unattached if
-    /// each was taken. Returns `r` with the device it attached on.
-    async fn attach_new(&self, v: &Volume, mut r: Record) -> Result<Record> {
+    /// Attaches `r`, which no live attach serves, with `attached` set; `was` is whether it was
+    /// set before. A ublk device of the volume that is still there, as a crash or a restart of
+    /// `pando serve` leaves it, is taken over; any other attach is a new one
+    /// ([`Plugin::attach_new`]). Returns `r` with the device it attached on.
+    async fn attach_unserved(&self, v: &Volume, r: Record, was: bool) -> Result<Record> {
+        let takes_over = r.fuse || was && r.device.is_some_and(|id| self.host.ublk_exists(id));
+        if !takes_over {
+            return self.attach_new(v, r, was).await;
+        }
+        self.ensure_attached(&r).await?;
+        Ok(r)
+    }
+
+    /// Attaches `r` on a new ublk device, as no device of its volume is on the host; the writes
+    /// it may hold are in its branch state. A device that is there already, though it was free
+    /// when [`Plugin::device_for`] chose it, is another process's: the attach moves on to the
+    /// next free one, up to [`DEVICE_TRIES`] devices. An attach that `pando serve` failed, which
+    /// leaves no device, sets `attached` back to `was`. Returns `r` with the device it attached
+    /// on.
+    async fn attach_new(&self, v: &Volume, mut r: Record, was: bool) -> Result<Record> {
         let (mut avoid, mut said) = (BTreeSet::new(), String::new());
         loop {
             let e = match self.attach(&r, device::Recover::Never, &mut said).await {
                 Ok(()) => return Ok(r),
-                Err(e) if Failure::of(&e) == Failure::InUse => e,
-                Err(e) => return Err(e),
+                Err(e) => e,
             };
+            let answered = e.downcast_ref::<Failed>().is_some();
+            if answered && (Failure::of(&e) != Failure::InUse || avoid.len() + 1 >= DEVICE_TRIES) {
+                self.change(v, |r| r.attached = was).await?;
+            }
+            if Failure::of(&e) != Failure::InUse {
+                return Err(e);
+            }
             let id = r.device.context("a ublk volume needs its device")?;
             avoid.insert(id);
             if avoid.len() >= DEVICE_TRIES {
-                self.change(v, |r| r.attached = false).await?;
-                return Err(e.context(format!(
-                    "another process added each of {DEVICE_TRIES} ublk devices first"
-                )));
+                return Err(e.context(format!("each of {DEVICE_TRIES} ublk devices was in use")));
             }
             r = self
                 .change(v, |r| r.device = Some(self.device_for(r, &avoid)))
                 .await?;
             eprintln!(
-                "volume {}: another process added /dev/ublkb{id} first; trying /dev/ublkb{}",
+                "volume {}: /dev/ublkb{id} is in use; trying /dev/ublkb{}",
                 r.name,
                 r.device.unwrap_or(id)
             );
@@ -1178,7 +1217,7 @@ impl<H: Host> Plugin<H> {
             )
         };
         if !live {
-            let new = !r.attached && !self.fuse;
+            let was = r.attached;
             r = self
                 .change(v, |r| {
                     r.fuse = self.fuse;
@@ -1188,11 +1227,7 @@ impl<H: Host> Plugin<H> {
                     r.attached = true;
                 })
                 .await?;
-            if new {
-                r = self.attach_new(v, r).await?;
-            } else {
-                self.ensure_attached(&r).await?;
-            }
+            r = self.attach_unserved(v, r, was).await?;
             v.slot.lock().await.live = Some(self.watch(&r));
         }
         let mnt = self.mount_dir(&r.name);
@@ -1257,6 +1292,7 @@ impl<H: Host> Plugin<H> {
             v.slot.lock().await.live = live;
             return Err(e);
         }
+        let live_before = live.is_some();
         if let Some(live) = live {
             live.end().await;
         }
@@ -1266,7 +1302,13 @@ impl<H: Host> Plugin<H> {
         } else {
             r
         };
-        self.ensure_attached(&r).await?;
+        let r = if live_before {
+            self.ensure_attached(&r).await?;
+            r
+        } else {
+            let was = r.attached;
+            self.attach_unserved(v, r, was).await?
+        };
         let [how, at] = self.served(&r)?;
         let tag = format!("volume {}", r.name);
         self.run(
@@ -1664,6 +1706,8 @@ mod tests {
         /// The ublk devices another process adds just after the plugin chose them: the plugin
         /// does not find them, and a new attach of one finds it there.
         foreign: BTreeSet<u32>,
+        /// The ublk devices the plugin finds on the host.
+        exists: BTreeSet<u32>,
     }
 
     impl Answers for VecDeque<Answered> {
@@ -1813,14 +1857,14 @@ mod tests {
             self.state().mounted.contains(p)
         }
 
-        fn ublk_exists(&self, _: u32) -> bool {
+        fn ublk_exists(&self, id: u32) -> bool {
             if let Some((met, cv)) = &self.meet {
                 let mut n = met.lock().unwrap();
                 *n += 1;
                 cv.notify_all();
                 drop(cv.wait_timeout_while(n, MEET_WAIT, |n| *n < 2).unwrap());
             }
-            false
+            self.state().exists.contains(&id)
         }
 
         fn loop_device_of(&self, _: &Path) -> Result<Option<PathBuf>> {
@@ -2486,8 +2530,8 @@ mod tests {
     }
 
     /// A plugin started on `dir` with volume `v` left attached and unmounted by the last one, as
-    /// a stop of `pando serve` while it attached `v` leaves it, whose next `held` attaches find
-    /// its device held.
+    /// a stop of `pando serve` while it attached `v` leaves it, with its device still there,
+    /// whose next `held` attaches find that device held.
     async fn left_attached(dir: &Path, held: u32) -> Arc<Plugin<Fake>> {
         let first = start(dir, Fake::default());
         new_volume(&first, "v").await;
@@ -2501,6 +2545,7 @@ mod tests {
         let host = Fake::default();
         *host.state() = first.host.state().clone();
         host.state().held = held;
+        host.state().exists.insert(4099);
         drop(first);
         start(dir, host)
     }
@@ -2573,7 +2618,6 @@ mod tests {
         assert_eq!(began.elapsed(), Duration::ZERO, "nothing under way: no wait");
     }
 
-    /// The `--publish-wait` of each detach the plugin sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn new_volumes_mounted_at_once_get_devices_of_their_own() {
         let dir = tempfile::tempdir().unwrap();
@@ -2638,9 +2682,7 @@ mod tests {
         let e = p.mount("v", "c", &stays()).await.unwrap_err();
 
         assert!(
-            format!("{e:#}").contains(&format!(
-                "another process added each of {DEVICE_TRIES} ublk devices first"
-            )),
+            format!("{e:#}").contains(&format!("each of {DEVICE_TRIES} ublk devices was in use")),
             "{e:#}"
         );
         assert_eq!(p.host.times("attach"), DEVICE_TRIES);
@@ -2669,6 +2711,58 @@ mod tests {
         assert!(!record(&p, "v").unwrap().attached);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_left_attached_volume_whose_device_is_gone_attaches_anew_and_moves_past_one_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = start(dir.path(), Fake::default());
+        new_volume(&first, "v").await;
+        first
+            .change(&first.volume("v").unwrap(), |r| {
+                r.device = Some(4099);
+                r.attached = true;
+            })
+            .await
+            .unwrap();
+        // As after a reboot: the device is gone, and another process adds it again first.
+        let host = Fake::default();
+        *host.state() = first.host.state().clone();
+        host.state().foreign.insert(4099);
+        drop(first);
+        let p = start(dir.path(), host);
+        settle(&p).await;
+
+        let ran = p.host.state().ran.clone();
+        let attaches: Vec<_> = ran.iter().filter(|c| c.starts_with("attach")).collect();
+        assert_eq!(attaches.len(), 2, "{ran:?}");
+        assert!(attaches[0].ends_with("/dev/ublkb4099 --recover=never"), "{ran:?}");
+        assert!(attaches[1].ends_with("/dev/ublkb4096 --recover=never"), "{ran:?}");
+        assert!(p.host.ran("detach --device /dev/ublkb4096"), "{ran:?}");
+        let r = record(&p, "v").unwrap();
+        assert!(!r.attached && r.device == Some(4096), "{r:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_attach_that_pando_serve_fails_leaves_the_volume_unattached() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(dir.path(), Fake::default());
+        new_volume(&p, "v").await;
+        p.host.state().fails.insert("attach".into());
+
+        p.mount("v", "c", &stays()).await.unwrap_err();
+
+        let r = record(&p, "v").unwrap();
+        assert!(!r.attached, "a failed attach leaves no device: {r:?}");
+        p.host.state().fails.clear();
+        p.host.state().unserved = 1;
+        p.host.state().unserved_as = Some(std::io::ErrorKind::PermissionDenied);
+        p.mount("v", "c", &stays()).await.unwrap_err();
+        assert!(
+            record(&p, "v").unwrap().attached,
+            "an attach whose answer was lost may have left a device"
+        );
+    }
+
+    /// The `--publish-wait` of each detach the plugin sent.
     fn publish_waits(p: &Plugin<Fake>) -> Vec<String> {
         p.host
             .state()
