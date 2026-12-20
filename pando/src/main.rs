@@ -418,6 +418,11 @@ impl Host {
         }
     }
 
+    /// How many attaches run.
+    fn attaches_running(&self) -> usize {
+        *self.attaches.borrow()
+    }
+
     /// Waits until no attach runs.
     async fn no_attaches(&self) {
         let _ = self.attaches.subscribe().wait_for(|n| *n == 0).await;

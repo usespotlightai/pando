@@ -28,13 +28,16 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::exit::Failure;
 use crate::{Cli, Command, Drained, Host};
 
 /// How long a daemon told twice to stop still waits for its attaches to commit their writes.
 const LAST_WAIT: Duration = Duration::from_secs(10);
+/// How long a stopping daemon whose attaches ended waits for the other requests under way, as a
+/// `detach` that waited for one of them to publish and now deletes its device.
+const REQUESTS_WAIT: Duration = Duration::from_secs(5);
 /// How often the daemon tells how many segment uploads it runs at once, when that changed.
 const UPLOADS_EVERY: Duration = Duration::from_secs(60);
 /// How long the daemon waits after an accept failed, as one does when it has no file
@@ -153,6 +156,7 @@ pub(crate) async fn serve(host: Arc<Host>, socket: &Path) -> Result<()> {
     crate::device::notify("READY=1");
     let mut told = None;
     let mut every = tokio::time::interval(UPLOADS_EVERY);
+    let requests = Arc::new(watch::Sender::new(0usize));
     loop {
         let (c, _) = tokio::select! {
             r = l.accept() => match r {
@@ -176,7 +180,9 @@ pub(crate) async fn serve(host: Arc<Host>, socket: &Path) -> Result<()> {
             () = signals.next() => break,
         };
         let host = Arc::clone(&host);
+        let request = Counted::new(&requests);
         tokio::spawn(async move {
+            let _request = request;
             if let Err(e) = answer(host, c).await {
                 eprintln!("request: {e:#}");
             }
@@ -192,7 +198,38 @@ pub(crate) async fn serve(host: Arc<Host>, socket: &Path) -> Result<()> {
             let _ = tokio::time::timeout(LAST_WAIT, host.no_attaches()).await;
         }
     }
+    let attaches = host.attaches_running();
+    if attaches > 0 {
+        eprintln!(
+            "stopping: cut off {attaches} attaches still publishing; the next attach of each branch \
+             publishes what it left"
+        );
+        return Ok(());
+    }
+    let mut left = requests.subscribe();
+    if tokio::time::timeout(REQUESTS_WAIT, left.wait_for(|n| *n == 0))
+        .await
+        .is_err()
+    {
+        eprintln!("stopping: cut off {} requests still under way", *left.borrow());
+    }
     Ok(())
+}
+
+/// Counts a request in a counter while it lives.
+struct Counted(Arc<watch::Sender<usize>>);
+
+impl Counted {
+    fn new(counter: &Arc<watch::Sender<usize>>) -> Counted {
+        counter.send_modify(|n| *n += 1);
+        Counted(Arc::clone(counter))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 /// Whether an accept that failed with `e` may pass once the daemon closes files or frees
@@ -252,6 +289,7 @@ fn bind_in(private: &Path, socket: &Path) -> Result<UnixListener> {
 /// Runs the request on `c` and writes its output to the client. An attach goes on once its
 /// client has gone, and its lines then go to this daemon's own standard output and error.
 async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
+    let counted = Arc::clone(&host);
     let (r, mut w) = c.into_split();
     let mut r = BufReader::new(r);
     if r.fill_buf().await?.is_empty() {
@@ -259,6 +297,7 @@ async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
     }
     let mut args = read_args(&mut r).await?;
     let cwd = (!args.is_empty()).then(|| PathBuf::from(args.remove(0)));
+    let mut busy = None;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (job, keep) = {
         let out = Out {
@@ -268,6 +307,9 @@ async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
         match request(&host, cwd, args) {
             Ok(cli) => {
                 let keep = matches!(cli.command, Command::Attach(_));
+                // Counts the attach until its last line is written, so a stopping daemon
+                // does not exit between the publish and the line that tells it.
+                busy = keep.then(|| counted.attaching());
                 let out = Out {
                     json: cli.json,
                     ..out
@@ -333,6 +375,7 @@ async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
     if !gone {
         w.write_all(format!("x{code}\n").as_bytes()).await?;
     }
+    drop(busy);
     Ok(())
 }
 
