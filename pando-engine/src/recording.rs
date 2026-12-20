@@ -76,10 +76,17 @@ pub(crate) async fn save(cache: &Cache, opened: &Entry, end: &Entry) -> Result<u
     }
     let mut r = merge(&used, &nodes, &load(cache, opened).await);
     r.indexes = cache.known_indexes(&r.entries);
-    cache.remote().put_recording(opened.hash, &r).await?;
-    if !end.is_empty() && end.hash != opened.hash {
-        cache.remote().put_recording(end.hash, &r).await?;
-    }
+    let remote = cache.remote();
+    let also_end = !end.is_empty() && end.hash != opened.hash;
+    let (a, b) = futures::join!(remote.put_recording(opened.hash, &r), async {
+        if also_end {
+            remote.put_recording(end.hash, &r).await
+        } else {
+            Ok(())
+        }
+    });
+    a?;
+    b?;
     Ok(r.entries.len())
 }
 

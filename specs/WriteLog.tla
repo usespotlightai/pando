@@ -367,19 +367,25 @@ UploadStart(h) ==
        /\ disk' = [disk EXCEPT ![h].publishing = H(p, p.seq)]
        /\ UNCHANGED <<deleted, ref, store, nextId, opens, advances, acked, histories>>
 
-\* The conditional PUT of the ref with the packed root and the log position.
+\* The conditional PUT of the ref with the packed root and the log position
+\* (Inner::log_pos). Once the log stopped, the uploader waits for the record in
+\* flight, and the position is closed when the upload holds the last flush
+\* before the stop; a closed position ends the close, as ClosePut does.
 UploadPut(h) ==
     LET p == proc[h]
         root == H(p, p.upSeq)
-        pos == Pos(p.gen, p.upSeq, Covering(p, p.upSeq), p.stopped)
+        pos == Pos(p.gen, p.upSeq, Covering(p, p.upSeq), p.stopped /\ p.upSeq >= p.closeSeq)
     IN /\ Running(h)
        /\ p.upping
+       /\ p.stopped => ~p.shipping
        /\ IF ref.exists /\ Ver(ref) = p.ver
           THEN /\ ref' = NewRef(p.life, root, p.gen, pos)
                /\ proc' = [proc EXCEPT ![h] =
                             [p EXCEPT !.upping = FALSE, !.upSeq = 0, !.ver = Ver(ref'),
                                       !.uploaded = Max(p.uploaded, p.upSeq), !.upRoot = root,
-                                      !.covered = Max(p.covered, pos.next), !.published = TRUE]]
+                                      !.covered = Max(p.covered, pos.next), !.published = TRUE,
+                                      !.closing = p.closing /\ ~pos.closed,
+                                      !.closeSeq = IF pos.closed THEN 0 ELSE p.closeSeq]]
                /\ disk' = [disk EXCEPT ![h].published = root, ![h].publishing = <<>>]
                /\ histories' = histories \cup {root}
           ELSE /\ proc' = [proc EXCEPT ![h] =
@@ -429,11 +435,23 @@ CloseStop(h) ==
                     [p EXCEPT !.stopped = TRUE, !.closing = TRUE, !.closeSeq = p.seq]]
        /\ UNCHANGED <<deleted, ref, store, disk, nextId, opens, advances, acked, histories>>
 
+\* A detach (Volume::checkpoint_closing) stops the log in the upload that holds
+\* every flush, once it packed, so that upload's PUT closes the log.
+CloseStopUploading(h) ==
+    LET p == proc[h]
+    IN /\ Running(h)
+       /\ ~p.stopped
+       /\ p.upping /\ p.upSeq = p.seq
+       /\ proc' = [proc EXCEPT ![h] =
+                    [p EXCEPT !.stopped = TRUE, !.closing = TRUE, !.closeSeq = p.seq]]
+       /\ UNCHANGED <<deleted, ref, store, disk, nextId, opens, advances, acked, histories>>
+
 ClosePut(h) ==
     LET p == proc[h]
         pos == Pos(p.gen, p.closeSeq, Covering(p, p.closeSeq), TRUE)
     IN /\ Running(h)
        /\ p.closing /\ ~p.shipping
+       /\ p.uploaded >= p.closeSeq
        /\ IF ref.exists /\ Ver(ref) = p.ver
           THEN /\ ref' = NewRef(p.life, p.upRoot, p.gen, pos)
                /\ proc' = [proc EXCEPT ![h] =
@@ -613,7 +631,7 @@ Next ==
         \/ \E n \in 0..MaxWrites + 1 : TrimOwn(h, n)
         \/ TrimListOlder(h)
         \/ \E k \in proc[h].toDelete : TrimDeleteOlder(h, k)
-        \/ CloseStop(h) \/ ClosePut(h)
+        \/ CloseStop(h) \/ CloseStopUploading(h) \/ ClosePut(h)
         \/ \E w \in proc[h].waiting : Ack(h, w)
         \/ Stop(h) \/ Lose(h)
     \/ AdvanceRead \/ AdvanceScan \/ AdvanceSeal \/ AdvanceStop

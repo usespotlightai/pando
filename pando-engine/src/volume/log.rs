@@ -14,13 +14,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use pando_format::{
     CHUNK_SIZE, Hash, LOG_CHUNKS_MAX, LOG_DATA_CHUNKS_MAX, LOG_SEAL_LEN, LogBody, LogPos, LogRecord,
     LogWrites, Ref, u64_from,
 };
 use tokio::sync::{Notify, watch};
 
-use super::{Inner, RETRY_AFTER, UPLOAD_EVERY, Write, backoff, fail_with, is_transient};
+use super::{Inner, LogClose, RETRY_AFTER, UPLOAD_EVERY, Write, backoff, fail_with, is_transient};
 use crate::ports::{Cpu, CpuClass, on_cpu};
 use crate::remote::Remote;
 use crate::{Error, Result};
@@ -50,6 +51,8 @@ const PENDING_MAX: usize = 32 << 20;
 const REPLAY_MAX: u64 = 100_000;
 /// How often an open tries each read and seal of the log when the store fails transiently.
 const READ_TRIES: usize = 10;
+/// Records a trim deletes at once.
+const TRIM_PARALLEL: usize = 16;
 
 /// A committed flush waiting for the log: its number, the branch's size, and its chunks.
 #[derive(Debug)]
@@ -72,6 +75,9 @@ struct Queue {
     trimmed: u64,
     /// Records below this number hold only published flushes.
     covered: u64,
+    /// The last commit when the log stopped: a ref that publishes it, or a later one, says the
+    /// log is closed.
+    stopped_at: u64,
     published: bool,
     older_trimmed: bool,
 }
@@ -374,7 +380,7 @@ impl Inner {
             generation: self.generation,
             flush: seq,
             next: q.records.partition_point(|to| *to <= seq) as u64,
-            closed: self.log.mode == LogMode::Off || *self.log.stopped.borrow(),
+            closed: self.log.mode == LogMode::Off || (*self.log.stopped.borrow() && seq >= q.stopped_at),
         }
     }
 
@@ -421,12 +427,14 @@ impl Inner {
         if *self.uploaded_seq.borrow() < seq {
             return Ok(());
         }
-        {
-            let _q = self.log.queue.lock();
-            self.log.stopped.send_replace(true);
+        if self.up.lock().log_close == LogClose::Closed {
+            // The upload that published `seq` closed the log already
+            // (`Volume::checkpoint_closing`).
+            self.trim_log().await;
+            return Ok(());
         }
-        self.log.wake.notify_one();
-        let _ = self.log.shipping.subscribe().wait_for(|s| !*s).await;
+        self.stop_log(seq);
+        self.log_idle().await;
         let pos = self.log_pos(seq);
         let (r, version) = {
             let up = self.up.lock();
@@ -466,6 +474,34 @@ impl Inner {
             }
         }
         self.commit_flush().await.map(drop)
+    }
+
+    /// Stops the log after commit `seq`, the last one: it takes no more flushes, and no record
+    /// starts any more. Nothing when it stopped already.
+    pub(super) fn stop_log(&self, seq: u64) {
+        {
+            let mut q = self.log.queue.lock();
+            if *self.log.stopped.borrow() {
+                return;
+            }
+            q.stopped_at = seq;
+            self.log.stopped.send_replace(true);
+        }
+        self.log.wake.notify_one();
+    }
+
+    /// Once the log stopped, waits for the record in flight, if any, so a log position taken
+    /// after it names every record this writer creates.
+    pub(super) async fn log_idle(&self) {
+        if *self.log.stopped.borrow() {
+            let _ = self.log.shipping.subscribe().wait_for(|s| !*s).await;
+        }
+    }
+
+    /// Waits until this writer has taken the branch; false when it is fenced or stopping.
+    pub(super) async fn wait_taken(&self) -> bool {
+        let mut stop = self.stop.subscribe();
+        self.taken(&mut stop).await
     }
 
     /// Waits until this writer has taken the branch; false when it is fenced or stopping.
@@ -619,31 +655,40 @@ impl Inner {
             q.older_trimmed |= older;
             (q.trimmed, q.covered, older)
         };
-        let mut done = from;
-        for n in from..to {
-            if self
-                .remote
-                .delete_log_record(&self.name, self.id, self.generation, n)
-                .await
-                .is_err()
-            {
-                break;
+        // The deletes of this writer's records and the list of what earlier writers left go
+        // at once: each is a round trip, and a close waits for them. Records up to the first
+        // delete that failed count as trimmed; a later trim deletes the rest again.
+        let own = futures::stream::iter(from..to)
+            .map(|n| {
+                self.remote
+                    .delete_log_record(&self.name, self.id, self.generation, n)
+            })
+            .buffered(TRIM_PARALLEL)
+            .collect::<Vec<_>>();
+        let list = async {
+            if older {
+                Some(self.remote.list_log(&self.name, self.id).await)
+            } else {
+                None
             }
-            done = n + 1;
-        }
+        };
+        let (deleted, listed) = futures::join!(own, list);
+        let done = from + deleted.iter().take_while(|r| r.is_ok()).count() as u64;
         self.log.queue.lock().trimmed = done;
-        if older && let Ok(all) = self.remote.list_log(&self.name, self.id).await {
+        if let Some(Ok(all)) = listed {
             let mut last: BTreeMap<u64, u64> = BTreeMap::new();
             for &(g, n, _) in &all {
                 let l = last.entry(g).or_insert(n);
                 *l = (*l).max(n);
             }
-            for (g, n, size) in all.into_iter().filter(|r| r.0 < self.generation) {
-                if last.get(&g) == Some(&n) && size == u64_from(LOG_SEAL_LEN) {
-                    continue;
-                }
-                let _ = self.remote.delete_log_record(&self.name, self.id, g, n).await;
-            }
+            let left = all.into_iter().filter(|&(g, n, size)| {
+                g < self.generation && !(last.get(&g) == Some(&n) && size == u64_from(LOG_SEAL_LEN))
+            });
+            futures::stream::iter(left)
+                .for_each_concurrent(TRIM_PARALLEL, |(g, n, _)| async move {
+                    let _ = self.remote.delete_log_record(&self.name, self.id, g, n).await;
+                })
+                .await;
         }
     }
 }
@@ -968,6 +1013,61 @@ mod tests {
         assert!(log_keys(&store).is_empty(), "no seal");
         assert_eq!(read(&b, data(7).len()).await, data(7));
         b.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_detach_closes_the_log_in_the_ref_update_of_its_last_upload() {
+        let (ports, store, _) = sim::ports(17);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let a = open(&ports, "/a", LogMode::Behind).await;
+        store.set_latency(Duration::from_millis(10));
+        a.write_at(&data(1), 1000).await.unwrap();
+        a.flush().await.unwrap();
+        a.write_at(&data(2), 1000).await.unwrap();
+        store.take_calls();
+        a.checkpoint_closing().await.unwrap();
+        a.close_log().await.unwrap();
+        a.close().await;
+        let updates = store
+            .take_calls()
+            .into_iter()
+            .filter(|(op, _)| *op == StoreOp::Update)
+            .count();
+        assert_eq!(updates, 1, "one ref update publishes and closes");
+        let r = reference(&ports).await;
+        assert!(
+            r.log.is_some_and(|l| l.closed && l.generation == r.generation),
+            "{r:?}"
+        );
+        assert!(log_keys(&store).is_empty(), "{:?}", log_keys(&store));
+
+        let b = open(&ports, "/b", LogMode::Strict).await;
+        assert_eq!(read(&b, data(2).len()).await, data(2));
+        b.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_detach_with_nothing_to_upload_closes_the_log_in_one_more_update() {
+        let (ports, store, _) = sim::ports(18);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let a = open(&ports, "/a", LogMode::Behind).await;
+        a.write_at(&data(2), 1000).await.unwrap();
+        a.checkpoint().await.unwrap();
+        store.take_calls();
+        a.checkpoint_closing().await.unwrap();
+        a.close_log().await.unwrap();
+        a.close().await;
+        let updates = store
+            .take_calls()
+            .into_iter()
+            .filter(|(op, _)| *op == StoreOp::Update)
+            .count();
+        assert_eq!(updates, 1, "close_log puts the close");
+        let r = reference(&ports).await;
+        assert!(
+            r.log.is_some_and(|l| l.closed && l.generation == r.generation),
+            "{r:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

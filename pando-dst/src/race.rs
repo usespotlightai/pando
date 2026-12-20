@@ -336,7 +336,16 @@ impl World {
                 let _ = tokio::time::timeout(WAIT, w.v.checkpoint()).await;
             }
             55..62 => {
-                if matches!(tokio::time::timeout(WAIT, w.v.checkpoint()).await, Ok(Ok(()))) {
+                // A detach's checkpoint closes the log in its last upload; a plain one leaves
+                // the close to close_log.
+                let published = if self.below(2) == 0 {
+                    tokio::time::timeout(WAIT, w.v.checkpoint_closing())
+                        .await
+                        .map(|r| r.map(drop))
+                } else {
+                    tokio::time::timeout(WAIT, w.v.checkpoint()).await
+                };
+                if matches!(published, Ok(Ok(()))) {
                     let _ = w.v.close_log().await;
                 }
                 host.open = Some(w);

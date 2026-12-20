@@ -36,6 +36,7 @@ Each action names the code it models:
 | `UploadStart`, `UploadPut` | `Inner::uploader`, `Inner::upload`, `Inner::log_pos` |
 | `TrimOwn`, `TrimListOlder`, `TrimDeleteOlder` | `Inner::trim_log` |
 | `CloseStop`, `ClosePut` | `Inner::close_log` |
+| `CloseStopUploading` | `Inner::upload` of `Volume::checkpoint_closing`, a detach's |
 | `Ack` | `Inner::wait_logged`, the return of a strict flush |
 | `Stop`, `Lose` | a crash, kill or detach; a host lost with its disk |
 | `AdvanceRead`, `AdvanceScan`, `AdvanceSeal`, `AdvancePut`, `AdvanceStop` | `branch::advance`, `log::seal` |

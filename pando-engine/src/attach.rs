@@ -454,17 +454,31 @@ impl Attachment {
         }
         report.absorb = t0.elapsed();
         if done.is_ok() {
-            done = v.checkpoint_report().await.map(|c| report.checkpoint = c);
+            done = v.checkpoint_closing().await.map(|c| report.checkpoint = c);
         }
         let t1 = Instant::now();
-        if done.is_ok()
-            && let Err(e) = v.close_log().await
-        {
-            report.log_open = Some(e.to_string());
-        }
+        // What is left after the checkpoint is independent store work, so it goes at once:
+        // closing the log (often only trimming it, once the last upload closed it) and the
+        // recording of the first reads, a hint keyed by the roots the branch opened and ended
+        // at. Neither needs the other, nor the local steps after them; the recording no longer
+        // waits for the handoff's removal of the image, which it never read.
+        let ok = done.is_ok();
+        let close = async {
+            let open = if ok { v.close_log().await.err() } else { None };
+            open.map(|e| e.to_string())
+        };
+        let record = async {
+            if ok && self.opts.record {
+                let n = recording::save(&self.cache, &v.opened(), &v.root()).await;
+                n.unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        (report.log_open, report.recorded) = futures::join!(close, record);
         let learner = self.learner.lock().take();
         if let Some(l) = learner {
-            if done.is_ok() {
+            if ok {
                 let _ = l.save().await;
             } else {
                 l.discard().await;
@@ -479,11 +493,6 @@ impl Attachment {
             && done.is_ok()
         {
             done = h.remove(v).await;
-        }
-        if done.is_ok() && self.opts.record {
-            report.recorded = recording::save(&self.cache, &v.opened(), &v.root())
-                .await
-                .unwrap_or(0);
         }
         v.close().await;
         report.after = t1.elapsed();
@@ -560,7 +569,7 @@ mod tests {
     use pando_format::{CHUNK_SIZE, u64_from, usize_from};
 
     use super::*;
-    use crate::sim::{self, SimBlock, SimDevices};
+    use crate::sim::{self, SimBlock, SimDevices, StoreOp};
 
     const SIZE: u64 = 2 << 20;
     const FRONT: &str = "/dev/ublkb0";
@@ -752,6 +761,69 @@ mod tests {
         want[3 * CHUNK_SIZE..3 * CHUNK_SIZE + 4096].fill(0x33);
         assert_eq!(got, want);
         v.close().await;
+    }
+
+    /// A detach of a small change, as a volume plugin's, which hands off to no image: the
+    /// upload puts its segment and change list at once and closes the log in its one ref
+    /// update, then the trim of the log and the recording of the first reads go at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_small_detach_updates_the_ref_once_and_puts_the_recording_at_once() {
+        const RTT: Duration = Duration::from_millis(100);
+        let (ports, store, _) = sim::ports(16);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let w = Arc::new(Cache::open(&ports, Path::new("/w")).await.unwrap());
+        let v = Volume::open(&ports, w, Path::new("/wv"), "main").await.unwrap();
+        v.write_at(&vec![5; usize_from(SIZE)], 0).await.unwrap();
+        v.checkpoint().await.unwrap();
+        v.close().await;
+        crate::branch::copy(&ports, "main", "fork", None).await.unwrap();
+
+        let cache = Arc::new(Cache::open(&ports, Path::new("/c")).await.unwrap());
+        let opts = AttachOptions {
+            record: true,
+            ..AttachOptions::default()
+        };
+        let a = Attachment::open(&ports, None, cache, Path::new("/v"), "fork", opts)
+            .await
+            .unwrap();
+        let v = Arc::clone(a.volume());
+        v.wait_generation().await.unwrap();
+        let mut b = vec![0; 100];
+        v.read_at(&mut b, 0).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        store.set_latency(RTT);
+        store.take_calls();
+        v.write_at(&[0x33; 4096], 3 * u64_from(CHUNK_SIZE)).await.unwrap();
+        drop(v);
+        let t0 = Instant::now();
+        let f = a.finish().await.unwrap();
+        let took = t0.elapsed();
+        let calls = store.take_calls();
+        let of = |op: StoreOp, prefix: &str| {
+            calls
+                .iter()
+                .filter(|(o, k)| *o == op && k.starts_with(prefix))
+                .count()
+        };
+        assert_eq!(of(StoreOp::Update, "refs/"), 1, "{calls:?}");
+        assert_eq!(of(StoreOp::Put, "hints/"), 2, "{calls:?}");
+        assert!(f.recorded > 0);
+        // The segment, its index and the change list at once; the log's record of the write,
+        // which went 50 ms later as the log gathers flushes, lands; the ref update; then the
+        // recording's read and its two puts, while the log trims. Closing the log in a ref
+        // update of its own and the recording's puts one after another took three more.
+        assert_eq!(took, 4 * RTT + RTT / 2, "{calls:?}");
+        let r = crate::remote::Remote::new(Arc::clone(&ports.store))
+            .get_ref("fork")
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(
+            r.log.is_some_and(|l| l.closed && l.generation == r.generation),
+            "{r:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

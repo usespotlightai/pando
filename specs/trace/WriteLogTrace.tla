@@ -45,7 +45,7 @@ Free(e) == e.ok <=> WL!At(e.l, e.g, e.n) = {}
 TakeWrites(e, p) == p.pc = "take" /\ e.gen = p.gen /\ LogIs(e, p.start)
 UploadWrites(e, p) ==
     /\ p.pc = "run" /\ p.upping /\ e.gen = p.gen
-    /\ LogIs(e, WL!Pos(p.gen, p.upSeq, WL!Covering(p, p.upSeq), p.stopped))
+    /\ LogIs(e, WL!Pos(p.gen, p.upSeq, WL!Covering(p, p.upSeq), p.stopped /\ p.upSeq >= p.closeSeq))
 CloseWrites(e, p) ==
     /\ p.pc = "run" /\ p.closing /\ ~p.shipping /\ e.gen = p.gen
     /\ LogIs(e, WL!Pos(p.gen, p.closeSeq, WL!Covering(p, p.closeSeq), TRUE))
@@ -135,6 +135,7 @@ Hidden ==
         \/ WL!ShipAbandon(h)
         \/ WL!UploadStart(h)
         \/ WL!CloseStop(h)
+        \/ WL!CloseStopUploading(h)
 
 Next ==
     \/ /\ i < Len(Trace)
