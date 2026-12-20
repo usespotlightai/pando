@@ -12,11 +12,11 @@
 //! attach at once. A remove deletes the branch when the plugin made it, and keeps one the
 //! store held before.
 //!
-//! The attaches live in `pando serve`, so a stop of the plugin leaves the mounted volumes as
-//! they are; it releases each volume waiting out its idle time, as Docker stops before it and
-//! `pando serve` after it. A restart of `pando serve` drains them and leaves their devices; the plugin checks each
-//! mounted volume every few seconds and attaches it again with `--recover=auto`, which takes
-//! the device over, or the FUSE mount whose connection systemd kept for the new daemon.
+//! The attaches live in `pando serve`, so a stop of the plugin leaves the mounted volumes as they
+//! are; it releases each volume waiting out its idle time, as Docker stops before it and `pando
+//! serve` after it. A restart of `pando serve` drains them and leaves their devices; the plugin
+//! checks each mounted volume every few seconds and attaches it again with `--recover=auto`, which
+//! takes the device over, or the FUSE mount whose connection systemd kept for the new daemon.
 //!
 //! Each volume has a record, `<root>/volumes/<volume>.json`, written before each step that
 //! changes the host, so a plugin that restarts finds what it left: it watches each volume
@@ -388,6 +388,8 @@ pub(crate) async fn plugin(args: PluginArgs) -> Result<ExitCode> {
         _ = int.recv() => {}
     }
     device::notify("STOPPING=1");
+    // Set before Docker's calls finish, so no idle timer starts a release meanwhile; `stop()`
+    // sets it again before it releases the idle volumes.
     p.stopping.store(true, Ordering::SeqCst);
     stop.send_replace(true);
     let _ = docker.await;

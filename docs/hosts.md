@@ -206,10 +206,11 @@ runs containers needs no sudo for them either. `--control-group` names another g
 mounted volume as it is. A stop releases each volume in its 30 s after the last unmount, all at
 once, so at shutdown, where Docker stops first and `pando-serve@` last, every volume is
 published before its `pando serve` drains. A crash or kill of the plugin leaves such a volume
-attached, and the next plugin starts its 30 s again. A restart of `pando-serve@<store>` drains its attaches and leaves their
-devices, as an [upgrade](#lifecycle) does; the plugin checks each mounted volume every 2 s and
-attaches it again with `--recover=auto`, which takes the device over, or the FUSE mount (see
-Frontends), so the containers on it wait rather than fail. A crash of either is the same. `install.sh --restart` restarts both.
+attached, and the next plugin starts its 30 s again. A restart of `pando-serve@<store>` drains
+its attaches and leaves their devices, as an [upgrade](#lifecycle) does; the plugin checks each
+mounted volume every 2 s and attaches it again with `--recover=auto`, which takes the device
+over, or the FUSE mount (see Frontends), so the containers on it wait rather than fail. A crash
+of either is the same. `install.sh --restart` restarts both.
 After a reboot, the units and Docker start again; a volume a container still mounts attaches
 again at the next mount, and one that held writes the store did not is attached and published
 at the plugin's start. Each volume's record in `/var/lib/pando-volume/volumes` is written before
