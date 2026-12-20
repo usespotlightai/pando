@@ -210,6 +210,21 @@ struct Up {
     passes: u64,
     put_bytes: u64,
     last_times: Option<PassTimes>,
+    log_close: LogClose,
+    /// The last commit a checkpoint waits for.
+    wanted: u64,
+}
+
+/// Whether an upload's ref update closes the log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LogClose {
+    /// No upload closes it.
+    Open,
+    /// A detach asks the upload that publishes every commit to close the log in its ref
+    /// update, which saves [`Volume::close_log`] one of its own.
+    Asked,
+    /// A ref this writer put says its log is closed.
+    Closed,
 }
 impl Up {
     fn new(version: Version, root: Entry, size: u64) -> Up {
@@ -229,6 +244,8 @@ impl Up {
             passes: 0,
             put_bytes: 0,
             last_times: None,
+            log_close: LogClose::Open,
+            wanted: 0,
         }
     }
 }
@@ -787,6 +804,31 @@ impl Volume {
         self.checkpoint_report().await.map(|_| ())
     }
 
+    /// [`Self::checkpoint_report`] for a detach, when no more writes come: the upload that
+    /// publishes the last commit also records in the ref that the log is closed, as
+    /// [`Self::close_log`] does, in the same update. Call [`Self::close_log`] after it all the
+    /// same: it does what is left, if anything, such as when no upload was needed.
+    pub async fn checkpoint_closing(&self) -> Result<CheckpointReport> {
+        /// Asks for the close until the checkpoint ends, however it ends.
+        struct Closing<'a>(&'a Inner);
+        impl Drop for Closing<'_> {
+            fn drop(&mut self) {
+                let mut up = self.0.up.lock();
+                if up.log_close == LogClose::Asked {
+                    up.log_close = LogClose::Open;
+                }
+            }
+        }
+        {
+            let mut up = self.inner.up.lock();
+            if up.log_close == LogClose::Open {
+                up.log_close = LogClose::Asked;
+            }
+        }
+        let _closing = Closing(&self.inner);
+        self.checkpoint_report().await
+    }
+
     /// [`Self::checkpoint`], reporting how long its parts took and what the uploads put.
     pub async fn checkpoint_report(&self) -> Result<CheckpointReport> {
         let _hurry = self.inner.gate.hurry();
@@ -802,6 +844,10 @@ impl Volume {
             (m.root.hash, m.size)
         };
         let mut rx = self.inner.changed.subscribe();
+        {
+            let mut up = self.inner.up.lock();
+            up.wanted = up.wanted.max(seq);
+        }
         self.inner.kick.notify_one();
         loop {
             {
@@ -1754,43 +1800,35 @@ impl Inner {
 
     async fn uploader(self: Arc<Self>) {
         let mut stop = self.stop.subscribe();
-        let mut changed = self.changed.subscribe();
-        loop {
-            let (taken, fenced) = {
-                let up = self.up.lock();
-                (up.gen_taken, up.fenced)
-            };
-            if fenced {
-                return;
-            }
-            if taken {
-                break;
-            }
-            tokio::select! {
-                _ = stop.wait_for(|s| *s) => return,
-                _ = changed.changed() => {}
-            }
-        }
         let mut refused = 0;
         let mut failed = 0;
+        let mut again = false;
         loop {
-            tokio::select! {
-                _ = stop.wait_for(|s| *s) => return,
-                () = self.kick.notified() => {}
-                () = tokio::time::sleep(UPLOAD_EVERY) => {}
+            if !again {
+                tokio::select! {
+                    _ = stop.wait_for(|s| *s) => return,
+                    () = self.kick.notified() => {}
+                    () = tokio::time::sleep(UPLOAD_EVERY) => {}
+                }
             }
-            let e = match self.upload().await {
-                Ok(()) => {
+            if !self.may_pack(&mut stop).await {
+                return;
+            }
+            let e = match self.upload(!again).await {
+                Ok(more) => {
+                    again = more;
                     refused = 0;
                     failed = 0;
                     let mut up = self.up.lock();
-                    if !up.fenced {
-                        up.failed = None;
+                    if up.fenced {
+                        return;
                     }
+                    up.failed = None;
                     continue;
                 }
                 Err(e) => e,
             };
+            again = false;
             {
                 let mut up = self.up.lock();
                 let (run, passes) = match &up.failed {
@@ -1826,8 +1864,37 @@ impl Inner {
         }
     }
 
-    /// Packs everything pending under the current local root and publishes it.
-    async fn upload(&self) -> Result<()> {
+    /// Waits until a pass may start: once this writer took the branch, or before, when a
+    /// checkpoint waits for a commit no upload published. A pass before the take packs while
+    /// the take is in flight and waits for it before the ref update; one started for every
+    /// flush in that time would miss the checkpoint's flush and leave it to a second pass.
+    /// False when the writer is fenced or stopping.
+    async fn may_pack(&self, stop: &mut watch::Receiver<bool>) -> bool {
+        let mut changed = self.changed.subscribe();
+        loop {
+            {
+                let uploaded = *self.uploaded_seq.borrow();
+                let up = self.up.lock();
+                if up.fenced {
+                    return false;
+                }
+                if up.gen_taken || up.wanted > uploaded {
+                    return true;
+                }
+            }
+            tokio::select! {
+                _ = stop.wait_for(|s| *s) => return false,
+                _ = changed.changed() => {}
+                () = self.kick.notified() => {}
+            }
+        }
+    }
+
+    /// Packs everything pending under the current local root and publishes it. With
+    /// `restartable`, a pass that a checkpoint overtook while it packed ends before its ref
+    /// update and returns true: the next pass, started at once, publishes the checkpoint's
+    /// commit too.
+    async fn upload(&self, restartable: bool) -> Result<bool> {
         let ((root, seq, tree, size), pin) = self.cache.pin_roots(|| {
             let m = self.mem.lock();
             (
@@ -1835,13 +1902,12 @@ impl Inner {
                 vec![pinned(m.root, m.tree.depth())],
             )
         });
-        let version = {
+        {
             let up = self.up.lock();
             if (root.hash == up.uploaded.hash && size == up.published_size) || up.fenced {
-                return Ok(());
+                return Ok(false);
             }
-            up.version.clone()
-        };
+        }
         let t0 = Instant::now();
         let dedup = self.dedup.lock().clone();
         let learner = self.learner.lock().clone();
@@ -1866,8 +1932,14 @@ impl Inner {
         };
         done.map_err(kept)?;
         let packed_at = Instant::now();
+        if let Some(again) = self.ends_unpublished(seq, restartable).await {
+            self.keep_landed(&p);
+            return Ok(again);
+        }
+        let version = self.up.lock().version.clone();
         self.up.lock().publishing = packed;
         self.persist().await.map_err(kept)?;
+        self.close_in_pass(seq).await;
         let pos = self.log_pos(seq);
         let r = Ref {
             size,
@@ -1878,20 +1950,7 @@ impl Inner {
             log: Some(pos),
             writer: Some(self.token),
         };
-        let new_version = match self.remote.put_ref(&self.name, &r, &version).await {
-            Ok(v) => v,
-            Err(e) => {
-                if matches!(e.kind(), Error::Fenced { .. }) {
-                    let mut up = self.up.lock();
-                    up.fenced = true;
-                    let e = fail_with(&mut up, e);
-                    drop(up);
-                    self.notify();
-                    return Err(Error::Shared(e));
-                }
-                return Err(kept(e));
-            }
-        };
+        let new_version = self.put_pass_ref(&r, &version).await.map_err(kept)?;
         let stats = p.stats();
         self.mark_published(&p);
         record_learned(dedup.as_ref(), learner.as_ref(), &p).await;
@@ -1904,6 +1963,9 @@ impl Inner {
             up.publishing = Entry::EMPTY;
             up.uploaded = root;
             up.last_from = root.hash;
+            if pos.closed {
+                up.log_close = LogClose::Closed;
+            }
             up.last = Some(stats);
             up.passes += 1;
             up.put_bytes += stats.bytes;
@@ -1924,7 +1986,59 @@ impl Inner {
         self.uploaded_seq.send_modify(|s| *s = (*s).max(seq));
         self.notify();
         let _ = self.persist().await;
-        Ok(())
+        Ok(false)
+    }
+
+    /// Whether a pass that packed the commits up to `seq` ends before its ref update, and if so
+    /// whether the next pass starts at once; `None` when it goes on to publish.
+    ///
+    /// The pack runs while the generation take may still be in flight, as right after an open:
+    /// it only creates segments and a change list under new keys, which nothing reads until a
+    /// ref names them, and a writer fenced meanwhile leaves them to GC. The ref update waits
+    /// for the take: it is conditional on the version the take put, and carries its
+    /// generation. So the pass is recorded as publishing only once the take is done, as before.
+    ///
+    /// A checkpoint that flushed after the pass took its root waits for a commit the pass does
+    /// not hold: the pass's ref update would leave it a whole second pass, packing and update.
+    /// With `restartable`, the pass ends instead, as one whose ref update failed does: it
+    /// published nothing and recorded nothing as publishing, and the next pass refers to the
+    /// chunks it stored, so it only packs what changed since and updates the ref once. Only one
+    /// pass in a row ends so, so checkpoints that keep coming cannot hold the ref back.
+    async fn ends_unpublished(&self, seq: u64, restartable: bool) -> Option<bool> {
+        if !self.wait_taken().await {
+            return Some(false);
+        }
+        (restartable && self.up.lock().wanted > seq).then_some(true)
+    }
+
+    /// Readies the log for the ref update of a pass that publishes the commits up to `seq`.
+    ///
+    /// A detach asks for the log's close in that update (`Volume::checkpoint_closing`) instead
+    /// of in one more after the last upload, and the pass that holds every commit stops the log
+    /// for it. It stops only now, once the pack is done, so the shipper keeps logging the
+    /// flushes before it while the segments upload, as without the close. Once the log stopped,
+    /// the record in flight lands first, so the ref names every record this writer created and
+    /// covers every commit: a later open has nothing to read from the log.
+    async fn close_in_pass(&self, seq: u64) {
+        if self.up.lock().log_close == LogClose::Asked && seq == self.mem.lock().flush_seq {
+            self.stop_log(seq);
+        }
+        self.log_idle().await;
+    }
+
+    /// The ref update of a pass. A fence stops the uploader for good.
+    async fn put_pass_ref(&self, r: &Ref, version: &Version) -> Result<Version> {
+        self.remote.put_ref(&self.name, r, version).await.map_err(|e| {
+            if !matches!(e.kind(), Error::Fenced { .. }) {
+                return e;
+            }
+            let mut up = self.up.lock();
+            up.fenced = true;
+            let e = fail_with(&mut up, e);
+            drop(up);
+            self.notify();
+            Error::Shared(e)
+        })
     }
 
     /// Lets later passes of this open refer to what `p`, a pass that did not publish, stored.
@@ -2062,6 +2176,147 @@ mod tests {
         );
         assert_eq!(read(&other, SIZE - 10, 10).await, vec![0; 10]);
         other.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_right_after_the_open_packs_while_the_generation_take_is_in_flight() {
+        const RTT: Duration = Duration::from_millis(100);
+        let (ports, store, _) = sim::ports(1);
+        branch(&ports, "main").await;
+        store.set_latency(RTT);
+        let v = Volume::open_then(&ports, host(&ports, "/a").await, Path::new("/a"), "main")
+            .await
+            .unwrap();
+        v.write_at(&data(1, 10), 100).await.unwrap();
+        let t0 = Instant::now();
+        v.checkpoint().await.unwrap();
+        assert_eq!(
+            t0.elapsed(),
+            2 * RTT,
+            "the segments upload while the take updates the ref, then the ref update"
+        );
+        v.close().await;
+        let other = Volume::open(&ports, host(&ports, "/b").await, Path::new("/b"), "main")
+            .await
+            .unwrap();
+        assert_eq!(read(&other, 100, 10).await, data(1, 10));
+        other.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_that_overtakes_a_pass_waits_for_one_ref_update() {
+        const RTT: Duration = Duration::from_millis(100);
+        let (ports, store, _) = sim::ports(1);
+        branch(&ports, "main").await;
+        let v = Volume::open(&ports, host(&ports, "/a").await, Path::new("/a"), "main")
+            .await
+            .unwrap();
+        store.set_latency(RTT);
+        v.write_at(&data(1, 10), 100).await.unwrap();
+        v.flush().await.unwrap();
+        tokio::time::sleep(RTT / 10).await;
+        v.write_at(&data(2, 10), 300_000).await.unwrap();
+        store.record_calls(true);
+        let t0 = Instant::now();
+        v.checkpoint().await.unwrap();
+        let updates = store
+            .take_calls()
+            .into_iter()
+            .filter(|(op, _)| *op == StoreOp::Update)
+            .count();
+        assert_eq!(updates, 1, "the overtaken pass leaves its ref update to the next");
+        assert_eq!(
+            t0.elapsed(),
+            RTT * 29 / 10,
+            "the rest of the overtaken pass's segment, the next one's, then the ref update"
+        );
+        v.close().await;
+        let other = Volume::open(&ports, host(&ports, "/b").await, Path::new("/b"), "main")
+            .await
+            .unwrap();
+        assert_eq!(read(&other, 100, 10).await, data(1, 10));
+        assert_eq!(read(&other, 300_000, 10).await, data(2, 10));
+        other.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gc_between_a_pack_before_the_take_and_its_publish_keeps_the_segments() {
+        let (ports, store, _) = sim::ports(1);
+        branch(&ports, "main").await;
+        let key = pando_format::keys::reference("main");
+        store.hold(StoreOp::Update, &key);
+        let a = Volume::open_then(&ports, host(&ports, "/a").await, Path::new("/a"), "main")
+            .await
+            .unwrap();
+        a.write_at(&data(1, 10), 100).await.unwrap();
+        let (published, report) = tokio::join!(a.checkpoint(), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                store.keys(pando_format::keys::SEGMENTS).len(),
+                2,
+                "the pass packed"
+            );
+            let opts = crate::gc::GcOptions {
+                delete: true,
+                keep_young: Duration::ZERO,
+                ..crate::gc::GcOptions::default()
+            };
+            let report = crate::gc::collect(&host(&ports, "/g").await, ports.clock.as_ref(), &opts)
+                .await
+                .unwrap();
+            store.release(StoreOp::Update, &key);
+            report
+        });
+        published.unwrap();
+        assert_eq!(
+            (report.dead, report.current_writer),
+            (0, 1),
+            "GC keeps the segment of the writer that takes the next generation: {report:?}"
+        );
+        a.close().await;
+        let c = Volume::open(&ports, host(&ports, "/c").await, Path::new("/c"), "main")
+            .await
+            .unwrap();
+        assert_eq!(read(&c, 100, 10).await, data(1, 10));
+        c.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_packed_before_a_lost_generation_take_publishes_nothing() {
+        let (ports, store, _) = sim::ports(1);
+        branch(&ports, "main").await;
+        let key = pando_format::keys::reference("main");
+        store.hold(StoreOp::Update, &key);
+        let a = Volume::open_then(&ports, host(&ports, "/a").await, Path::new("/a"), "main")
+            .await
+            .unwrap();
+        let b = Volume::open_then(&ports, host(&ports, "/b").await, Path::new("/b"), "main")
+            .await
+            .unwrap();
+        a.write_at(&data(1, 10), 100).await.unwrap();
+        b.write_at(&data(2, 10), 100).await.unwrap();
+        let (ra, rb, ()) = tokio::join!(a.checkpoint(), b.checkpoint(), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                store.keys(pando_format::keys::SEGMENTS).len(),
+                4,
+                "both passes packed while their takes wait"
+            );
+            store.release(StoreOp::Update, &key);
+        });
+        assert!(ra.is_ok() != rb.is_ok(), "{ra:?} {rb:?}");
+        let won = if ra.is_ok() { data(1, 10) } else { data(2, 10) };
+        a.close().await;
+        b.close().await;
+        let c = Volume::open(&ports, host(&ports, "/c").await, Path::new("/c"), "main")
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&c, 100, 10).await,
+            won,
+            "the ref holds the winner's write only"
+        );
+        c.close().await;
     }
 
     #[tokio::test(start_paused = true)]

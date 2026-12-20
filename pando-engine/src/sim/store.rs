@@ -56,6 +56,8 @@ struct State {
     latency: Duration,
     slow: Vec<(String, Duration)>,
     versioned: bool,
+    /// The calls since [`SimStore::record_calls`] turned recording on, or `None` while off.
+    calls: Option<Vec<(StoreOp, String)>>,
 }
 
 /// An object store in memory, with S3's conditional write rules. An object's version is the hash
@@ -153,7 +155,22 @@ impl SimStore {
             .send_modify(|h| h.retain(|(o, p)| (*o, p.as_str()) != (op, prefix)));
     }
 
+    /// Starts or stops recording each call, for [`SimStore::take_calls`]; a new store records
+    /// none, so long runs keep no list.
+    pub fn record_calls(&self, on: bool) {
+        self.state.lock().calls = on.then(Vec::new);
+    }
+
+    /// The calls recorded since recording started or this last took them, in the order they
+    /// started, with the key or folder each named.
+    pub fn take_calls(&self) -> Vec<(StoreOp, String)> {
+        self.state.lock().calls.as_mut().map_or_default(std::mem::take)
+    }
+
     async fn round_trip(&self, op: StoreOp, key: &str) {
+        if let Some(calls) = &mut self.state.lock().calls {
+            calls.push((op, key.to_string()));
+        }
         let mut answering = self.answering.subscribe();
         let _ = answering.wait_for(|on| *on).await;
         let mut held = self.held.subscribe();
