@@ -399,6 +399,14 @@ UploadPut(h) ==
                /\ UNCHANGED <<deleted, ref, disk, histories>>
        /\ UNCHANGED <<deleted, store, nextId, opens, advances, acked>>
 
+\* The ref update fails without taking effect, as a store error does; the
+\* uploader tries again with a new pass. A stopped log stays stopped.
+UploadFail(h) ==
+    /\ Running(h)
+    /\ proc[h].upping
+    /\ proc' = [proc EXCEPT ![h].upping = FALSE, ![h].upSeq = 0]
+    /\ UNCHANGED <<deleted, ref, store, disk, nextId, opens, advances, acked, histories>>
+
 \* The writer deletes a record the published ref covers. Trims run from the
 \* shipper and from close_log at once, so a record may be deleted again, and a
 \* shipper fenced by the uploader still trims.
@@ -633,7 +641,7 @@ Next ==
         \/ \E to \in 1..MaxWrites + 1 : ShipBatch(h, to)
         \/ ShipNumber(h) \/ ShipCovered(h) \/ ShipCreate(h) \/ ShipFence(h)
         \/ ShipAbandon(h)
-        \/ UploadStart(h) \/ UploadPut(h)
+        \/ UploadStart(h) \/ UploadPut(h) \/ UploadFail(h)
         \/ \E n \in 0..MaxWrites + 1 : TrimOwn(h, n)
         \/ TrimListOlder(h)
         \/ \E k \in proc[h].toDelete : TrimDeleteOlder(h, k)

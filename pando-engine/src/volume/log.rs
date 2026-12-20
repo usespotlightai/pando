@@ -1097,6 +1097,60 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_closing_ref_update_that_failed_is_tried_again() {
+        let (ports, store, _) = sim::ports(22);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let a = open(&ports, "/a", LogMode::Strict).await;
+        a.write_at(&data(3), 1000).await.unwrap();
+        a.flush().await.unwrap();
+        a.write_at(&data(4), 1000).await.unwrap();
+        store.inject(Fault {
+            op: StoreOp::Update,
+            applied: false,
+            permanent: false,
+        });
+        store.record_calls(true);
+        a.checkpoint_closing().await.unwrap();
+        a.close_log().await.unwrap();
+        a.close().await;
+        let updates = store
+            .take_calls()
+            .into_iter()
+            .filter(|(op, _)| *op == StoreOp::Update)
+            .count();
+        assert_eq!(updates, 2, "the failed update, then the next pass's");
+        let r = reference(&ports).await;
+        assert!(
+            r.log.is_some_and(|l| l.closed && l.generation == r.generation),
+            "{r:?}"
+        );
+        let b = open(&ports, "/b", LogMode::Strict).await;
+        assert_eq!(read(&b, data(4).len()).await, data(4));
+        b.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_crash_after_a_failed_closing_ref_update_loses_nothing() {
+        let (ports, store, _) = sim::ports(23);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let a = open(&ports, "/a", LogMode::Strict).await;
+        a.write_at(&data(5), 1000).await.unwrap();
+        a.flush().await.unwrap();
+        a.write_at(&data(6), 1000).await.unwrap();
+        block_uploads(&store);
+        let _ = tokio::time::timeout(Duration::from_secs(3), a.checkpoint_closing()).await;
+        assert!(
+            a.upload_failures().is_some(),
+            "the closing pass failed after the stop"
+        );
+        a.kill().await;
+        store.clear_faults();
+        let b = open(&ports, "/b", LogMode::Strict).await;
+        assert_eq!(read(&b, data(6).len()).await, data(6));
+        b.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_detach_with_nothing_to_upload_closes_the_log_in_one_more_update() {
         let (ports, store, _) = sim::ports(18);
         Volume::create(&ports, "main", SIZE).await.unwrap();

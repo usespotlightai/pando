@@ -33,7 +33,7 @@ Each action names the code it models:
 | `Write` | a write to the volume, kept by the host's journal unless the host fails first; `Inner::start_journal` gives a resumed writer the journal's writes back |
 | `Commit` | `Inner::commit_once`: a flush, or a checkpoint's or a detach's commit; `logged = FALSE` is one the queue drops and leaves to the uploader |
 | `ShipBatch`, `ShipNumber`, `ShipCreate`, `ShipFence`, `ShipCovered`, `ShipAbandon` | `Log::take_batch`, `Inner::shipper`, `Inner::put_record` |
-| `UploadStart`, `UploadPut` | `Inner::uploader`, `Inner::upload`, `Inner::log_pos` |
+| `UploadStart`, `UploadPut`, `UploadFail` | `Inner::uploader`, `Inner::upload`, `Inner::log_pos`; `UploadFail` is a ref update that failed transiently |
 | `TrimOwn`, `TrimListOlder`, `TrimDeleteOlder` | `Inner::trim_log` |
 | `CloseStop`, `ClosePut` | `Inner::close_log` |
 | `CloseStopUploading` | `Inner::upload` of `Volume::checkpoint_closing`, a detach's |
@@ -47,8 +47,8 @@ Each action names the code it models:
 The ref's version is a hash of its contents, as an S3 ETag is, so two refs with the same contents
 have the same version; the simulated store in `pando-engine` versions objects the same way.
 
-Not modelled: transient store errors (a failed call is retried or ends the process, which
-`Stop` covers), the contents of segments and checkpoints, and more than one branch.
+Not modelled: transient store errors other than an upload's ref update (`UploadFail`; any other
+failed call is retried or ends the process, which `Stop` covers), the contents of segments and checkpoints, and more than one branch.
 
 ## Running
 
