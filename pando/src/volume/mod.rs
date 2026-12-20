@@ -12,16 +12,17 @@
 //! attach at once. A remove deletes the branch when the plugin made it, and keeps one the
 //! store held before.
 //!
-//! The attaches live in `pando serve`, so a restart of the plugin leaves them as they are. A
-//! restart of `pando serve` drains them and leaves their devices; the plugin checks each
+//! The attaches live in `pando serve`, so a stop of the plugin leaves the mounted volumes as
+//! they are; it releases each volume waiting out its idle time, as Docker stops before it and
+//! `pando serve` after it. A restart of `pando serve` drains them and leaves their devices; the plugin checks each
 //! mounted volume every few seconds and attaches it again with `--recover=auto`, which takes
 //! the device over, or the FUSE mount whose connection systemd kept for the new daemon.
 //!
 //! Each volume has a record, `<root>/volumes/<volume>.json`, written before each step that
 //! changes the host, so a plugin that restarts finds what it left: it watches each volume
 //! still mounted, and publishes and detaches each volume it attached but that is no longer
-//! mounted, as after a reboot. A volume still mounted for no one, as a stop leaves one waiting
-//! out its idle time, waits it out again.
+//! mounted, as after a reboot. A volume still mounted for no one, as a crash leaves one
+//! waiting out its idle time, waits it out again.
 //!
 //! Docker gives a call one to two minutes, while a publish can take longer. So no call of
 //! Docker's waits for another call's publish: a mount waits only while Docker does and keeps
@@ -393,7 +394,7 @@ pub(crate) async fn plugin(args: PluginArgs) -> Result<ExitCode> {
     let _ = control.await;
     let _ = std::fs::remove_file(&p.args.plugin_socket);
     let _ = std::fs::remove_file(&p.args.control);
-    let mut releases = std::mem::take(&mut *p.releases.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut releases = p.stop();
     if !releases.is_empty() {
         eprintln!("stopping: waiting for {} detaches", releases.len());
         tokio::select! {
@@ -531,7 +532,9 @@ impl<H: Host> Plugin<H> {
             let idle = {
                 let mut s = v.slot.lock().await;
                 s.live = Some(self.watch(&r));
-                r.mounts.is_empty().then(|| {
+                // As recorded now, not as loaded: an unmount since then found no attach live,
+                // and so started no timer.
+                s.record.as_ref().is_some_and(|r| r.mounts.is_empty()).then(|| {
                     s.idle += 1;
                     s.idle
                 })
@@ -544,6 +547,25 @@ impl<H: Host> Plugin<H> {
         if let Err(e) = self.release(&v, Release::Always).await {
             eprintln!("volume {}: publish what the last plugin left: {e:#}", r.name);
         }
+    }
+
+    /// Stops the plugin once no call is under way: an idle timer that ends from now on does
+    /// nothing, and each volume mounted for no one, as one waiting out its idle time, is
+    /// released, all at once. Returns the releases and recoveries to wait for. A release a
+    /// timer started is waited for too, since the one started here waits for its `ops` lock.
+    fn stop(&self) -> JoinSet<()> {
+        self.stopping.store(true, Ordering::SeqCst);
+        let volumes: Vec<(String, Arc<Volume>)> = self
+            .volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(n, v)| (n.clone(), Arc::clone(v)))
+            .collect();
+        for (name, v) in volumes {
+            drop(self.start_release(&name, v, Release::Idle, None));
+        }
+        std::mem::take(&mut *self.releases.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Runs `work` on its own task, which the plugin waits for when it stops.
@@ -625,6 +647,18 @@ impl<H: Host> Plugin<H> {
                 drop(p.start_release(&name, v, Release::Idle, Some(ops)));
             }
         });
+    }
+
+    /// Watches volume `v` again after a release that failed once its watch had ended, while it
+    /// is still attached: the watch attaches it again where no daemon serves it, and the next
+    /// mount mounts it.
+    async fn watch_again(&self, v: &Volume) {
+        let mut s = v.slot.lock().await;
+        if s.live.is_none()
+            && let Some(r) = s.record.clone().filter(|r| r.attached)
+        {
+            s.live = Some(self.watch(&r));
+        }
     }
 
     /// Whether volume `v` is still attached and mounted for no one since its `n`th last
@@ -1266,7 +1300,10 @@ impl<H: Host> Driver for Plugin<H> {
         if live && r.mounts.is_empty() {
             // Mounted for no one, as it waits out its idle time: released, unless a mount
             // joins it first, so that the checkpoint is the same as of a released volume.
-            self.release(&v, Release::Idle).await?;
+            if let Err(e) = self.release(&v, Release::Idle).await {
+                eprintln!("volume {volume}: release it for a checkpoint: {e:#}; publishing it attached");
+                self.watch_again(&v).await;
+            }
             (r, live) = state().await?;
         }
         let tag = format!("volume {volume}");
@@ -1414,6 +1451,8 @@ mod tests {
         unserved_as: Option<std::io::ErrorKind>,
         /// `refs` fails as an unreachable store does.
         store_down: bool,
+        /// The commands that fail, by name.
+        fails: BTreeSet<String>,
     }
 
     impl Answers for VecDeque<Answered> {
@@ -1461,6 +1500,10 @@ mod tests {
             }
             let a: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
             self.state().ran.push(a.join(" "));
+            if self.state().fails.contains(&a[0]) {
+                let e = json!({"event": "error", "message": format!("{} failed", a[0])});
+                return Ok(VecDeque::from([Answered::Out(e.to_string()), Answered::Exit(1)]));
+            }
             match a[0].as_str() {
                 "publish" => drop(self.publish.read().await),
                 "checkpoint" => drop(self.checkpoint.read().await),
@@ -2052,17 +2095,85 @@ mod tests {
         let host = Fake::default();
         *host.state() = first.host.state().clone();
         drop(first);
+        let text = std::fs::read(dir.path().join("volumes/volumes/v.json")).unwrap();
+        let r: Record = serde_json::from_slice(&text).unwrap();
+        assert!(r.attached && r.mounts.is_empty(), "{r:?}");
 
         let p = start_keeping(dir.path(), host, RELEASE_AFTER);
         settle(&p).await;
-
         assert!(p.host.state().mounted.contains(&mnt) && !p.host.ran("detach"));
-        assert_eq!(p.mount("v", "b", &stays()).await.unwrap(), mnt);
-        p.unmount("v", "b").await.unwrap();
         tokio::time::sleep(RELEASE_AFTER + Duration::from_secs(1)).await;
         settle(&p).await;
+
         assert!(p.host.ran("detach") && p.host.state().mounted.is_empty());
         assert!(!record(&p, "v").unwrap().attached);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unmount_before_the_recovery_runs_still_starts_the_idle_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = start_keeping(dir.path(), Fake::default(), RELEASE_AFTER);
+        new_volume(&first, "v").await;
+        first.mount("v", "a", &stays()).await.unwrap();
+        let host = Fake::default();
+        *host.state() = first.host.state().clone();
+        drop(first);
+
+        let p = start_keeping(dir.path(), host, RELEASE_AFTER);
+        p.unmount("v", "a").await.unwrap();
+        settle(&p).await;
+        assert!(!p.host.ran("detach"));
+        tokio::time::sleep(RELEASE_AFTER + Duration::from_secs(1)).await;
+        settle(&p).await;
+
+        assert!(p.host.ran("detach") && p.host.state().mounted.is_empty());
+        assert!(!record(&p, "v").unwrap().attached);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_releases_the_idle_volumes_and_leaves_the_mounted_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, mnt) = idle(dir.path()).await;
+        new_volume(&p, "w").await;
+        let kept = p.mount("w", "c", &stays()).await.unwrap();
+        new_volume(&p, "x").await;
+        p.mount("x", "c", &stays()).await.unwrap();
+        p.unmount("x", "c").await.unwrap();
+
+        let mut releases = p.stop();
+        while releases.join_next().await.is_some() {}
+
+        let st = p.host.state().clone();
+        assert!(!st.mounted.contains(&mnt) && st.mounted.contains(&kept), "{st:?}");
+        assert_eq!(p.host.times("detach"), 2);
+        assert!(!record(&p, "v").unwrap().attached && !record(&p, "x").unwrap().attached);
+        assert!(record(&p, "w").unwrap().attached);
+        tokio::time::sleep(RELEASE_AFTER * 2).await;
+        settle(&p).await;
+        assert_eq!(p.host.times("detach"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_whose_release_fails_publishes_the_volume_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, _) = idle(dir.path()).await;
+        p.host.state().fails.insert("detach".into());
+
+        let e = p.checkpoint("v", "c1", &stays()).await.unwrap();
+
+        assert_eq!(e["checkpoint"], "c1");
+        assert!(p.host.at("detach") < p.host.at("publish"));
+        assert!(p.host.at("publish") < p.host.at("checkpoint"));
+        assert!(record(&p, "v").unwrap().attached);
+        assert!(
+            p.volume("v").unwrap().slot.lock().await.live.is_some(),
+            "it is watched again"
+        );
+        p.host.state().fails.clear();
+        tokio::time::sleep(RELEASE_AFTER).await;
+        settle(&p).await;
+        assert!(!record(&p, "v").unwrap().attached);
+        assert!(p.host.state().served.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

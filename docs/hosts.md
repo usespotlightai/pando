@@ -90,7 +90,9 @@ them, and then stops the unit, which drains it. At boot the enabled unit starts 
 no device, so `--recover=auto` adds a new one. It serves the branch from what the host kept:
 the state and journal under `--state`, and after a handoff the image, which holds every write
 since the handoff. Writes the store had not received are published once the branch opens.
-The file systems are mounted again after the unit starts.
+The file systems are mounted again after the unit starts. For Docker volumes, Docker stops
+before `pando-volume`, which releases each volume no container mounts, and `pando-serve@` stops
+after it (see [Restarts](#docker-volumes)).
 
 A power loss or kernel panic skips the drain. Writes the host made durable survive, which
 covers every write acknowledged before a flush (FLUSH or FUA), as on a disk with a volatile
@@ -201,8 +203,10 @@ manage them; see [cli.md](cli.md#volume). They ask the plugin on its control soc
 runs containers needs no sudo for them either. `--control-group` names another group.
 
 **Restarts.** The attaches live in `pando serve`, so a restart of the plugin leaves every
-volume as it is; one in its 30 s after the last unmount waits them out again in the new
-plugin. A restart of `pando-serve@<store>` drains its attaches and leaves their
+mounted volume as it is. A stop releases each volume in its 30 s after the last unmount, all at
+once, so at shutdown, where Docker stops first and `pando-serve@` last, every volume is
+published before its `pando serve` drains. A crash or kill of the plugin leaves such a volume
+attached, and the next plugin starts its 30 s again. A restart of `pando-serve@<store>` drains its attaches and leaves their
 devices, as an [upgrade](#lifecycle) does; the plugin checks each mounted volume every 2 s and
 attaches it again with `--recover=auto`, which takes the device over, or the FUSE mount (see
 Frontends), so the containers on it wait rather than fail. A crash of either is the same. `install.sh --restart` restarts both.
