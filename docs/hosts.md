@@ -178,13 +178,18 @@ the store already, and must hold an ext4 file system. Names are letters, digits,
 store, the branch, and the device while the volume is attached.
 
 **Mount and unmount.** The first container that mounts a volume attaches its branch and mounts
-it under `/var/lib/pando-volume/mnt`. When the last one lets go, the plugin unmounts it and
-detaches it, which publishes the branch. A mount that waits for a checkpoint or a publish of
+it under `/var/lib/pando-volume/mnt`. When the last one lets go, the plugin syncs its file
+system, and 30 s later (`--release-after`; `0` for at once), unless a container mounted it
+meanwhile, unmounts it and detaches it, which publishes the branch. Docker mounts a container's
+volumes for short calls too, as for each `docker cp` into it, so a mount in that time joins the
+attach at once. A mount that waits for a checkpoint or a publish of
 the same volume stops when Docker stops waiting for it, and a mount that ends after that is
 undone, so a timed-out mount leaves no mount behind. `docker volume rm` never waits for a
-publish: while one runs, Docker reports the volume in use, so a retry finishes the remove.
-Docker removes only a volume no container refers to, so the remove also unmounts and publishes
-a volume that is still recorded as mounted, and a retry then removes it. The remove deletes
+publish of another call: while one runs, Docker reports the volume in use, so a retry finishes
+the remove. Docker removes only a volume no container refers to, so the remove itself unmounts
+and publishes a volume that is still attached, as one in its 30 s, or still recorded as
+mounted, and then removes it; if that takes longer than 50 s, Docker reports the volume in use
+and a retry removes it. The remove deletes
 the branch from the store when the plugin made it, from `from`, `checkpoint` or `size`; a
 branch the store held before the volume stays, as do checkpoints. `docker volume inspect` shows
 which in `remove_deletes_branch`.
@@ -196,7 +201,8 @@ manage them; see [cli.md](cli.md#volume). They ask the plugin on its control soc
 runs containers needs no sudo for them either. `--control-group` names another group.
 
 **Restarts.** The attaches live in `pando serve`, so a restart of the plugin leaves every
-volume as it is. A restart of `pando-serve@<store>` drains its attaches and leaves their
+volume as it is; one in its 30 s after the last unmount waits them out again in the new
+plugin. A restart of `pando-serve@<store>` drains its attaches and leaves their
 devices, as an [upgrade](#lifecycle) does; the plugin checks each mounted volume every 2 s and
 attaches it again with `--recover=auto`, which takes the device over, or the FUSE mount (see
 Frontends), so the containers on it wait rather than fail. A crash of either is the same. `install.sh --restart` restarts both.
