@@ -289,10 +289,11 @@ pub const STALE_AGE: Duration = Duration::from_secs(30);
 /// started the device leaves it, or a detach cut off after its stop. Such a device never served
 /// I/O, or its daemon took every request before the stop removed its block device, so it holds
 /// no write. Fails with [`io::ErrorKind::ResourceBusy`] and leaves the device as it is when it
-/// is not stopped, when it was added less than [`STALE_AGE`] ago, or while a process holds
-/// `/dev/ublkcN`: a daemon starting it, or publishing its branch after a stop. It holds the
-/// character device while it checks the state again, so no daemon starts the device meanwhile.
-/// A device that is gone already is fine.
+/// is not stopped, when its character device `/dev/ublkcN` is missing or was made less than
+/// [`STALE_AGE`] ago, or while a process holds it: a daemon starting the device, or publishing
+/// its branch after a stop. It holds the character device while it checks the state again, so
+/// no daemon starts the device meanwhile, and deletes the device only if it is still the one it
+/// checked. A device that is gone already is fine.
 pub async fn remove_stale(id: u32) -> io::Result<()> {
     blocking(move || {
         let busy = |why: String| io::Error::new(io::ErrorKind::ResourceBusy, why);
@@ -311,29 +312,38 @@ pub async fn remove_stale(id: u32) -> io::Result<()> {
         if Path::new(&format!("/sys/block/ublkb{id}")).exists() {
             return Err(busy(format!("ublk device {id} still has its block device")));
         }
-        let age = added_ago(id);
+        let cdev = cdev_path(id);
+        let Some((was, made)) = node(id)? else {
+            return Err(busy(format!(
+                "{} is not there yet: a daemon may be starting the device",
+                cdev.display()
+            )));
+        };
+        let age = made.elapsed().unwrap_or_default();
         if age < STALE_AGE {
             return Err(busy(format!(
                 "ublk device {id} was added {age:.0?} ago and has not started: a daemon may be starting it"
             )));
         }
-        let cdev = Path::new("/dev").join(format!("ublkc{id}"));
         let held = match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_CLOEXEC)
             .open(&cdev)
         {
-            Ok(f) => Some(f),
+            Ok(f) => f,
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
                 return Err(busy(format!(
                     "a process holds {}: a daemon starting the device, or publishing its branch after a stop",
                     cdev.display()
                 )));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
+        if node_of(&held.metadata()?) != was {
+            return Ok(());
+        }
         match c.info(id) {
             Ok(i) if i.state == ctrl::STATE_DEAD => {}
             Ok(i) => return Err(not_stopped(i.state)),
@@ -341,27 +351,71 @@ pub async fn remove_stale(id: u32) -> io::Result<()> {
             Err(e) => return Err(e),
         }
         drop(held);
-        within(RELEASE_WAIT, move || {
-            match Ctrl::open()?.cmd(ctrl::CMD_DEL_DEV, id, 0, None) {
-                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(()),
-                r => r,
-            }
-        })
+        del_dev(id, Some(was))
     })
     .await
 }
 
-/// How long ago device `id` was added, as the age of its character device tells; zero when it
-/// cannot tell.
-fn added_ago(id: u32) -> Duration {
-    [
-        format!("/dev/ublkc{id}"),
-        format!("/sys/class/ublk-char/ublkc{id}/dev"),
-    ]
-    .iter()
-    .find_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-    .and_then(|t| t.elapsed().ok())
-    .unwrap_or_default()
+/// The character device of device `id`.
+fn cdev_path(id: u32) -> std::path::PathBuf {
+    Path::new("/dev").join(format!("ublkc{id}"))
+}
+
+/// What tells device `id` from a later device with the same id: the inode of its character
+/// device, which the kernel makes anew for each device. Missing when there is none.
+type Node = (u64, u64);
+
+fn node_of(m: &std::fs::Metadata) -> Node {
+    use std::os::unix::fs::MetadataExt;
+    (m.ino(), m.rdev())
+}
+
+/// The [`Node`] of device `id`, and when its character device was made; `None` when there is
+/// none.
+fn node(id: u32) -> io::Result<Option<(Node, std::time::SystemTime)>> {
+    match std::fs::metadata(cdev_path(id)) {
+        Ok(m) => Ok(Some((node_of(&m), m.modified()?))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Deletes stopped device `id` if it is still the device whose character device was `was`
+/// (`None`: there was none), waiting at most [`RELEASE_WAIT`] for the kernel to free it. A device
+/// that is gone, or that is a later one with the same id, is left as it is.
+fn del_dev(id: u32, was: Option<Node>) -> io::Result<()> {
+    within(RELEASE_WAIT, move || {
+        if node(id)?.map(|(n, _)| n) != was {
+            return Ok(());
+        }
+        match Ctrl::open()?.cmd(ctrl::CMD_DEL_DEV, id, 0, None) {
+            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(()),
+            r => r,
+        }
+    })
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!(
+                    "no daemon holds ublk device {id}, but its delete did not finish within \
+                     {RELEASE_WAIT:?}: a mount or an open file still holds /dev/ublkb{id}, and the \
+                     kernel frees it once they let go of it"
+                ),
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// Sets a flag when dropped: a blocking task whose caller went away sees it and stops.
+struct Cancel(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Sets the size of started device `id` to `size` bytes, a multiple of 4 KiB. The volume it
@@ -380,10 +434,15 @@ pub async fn stop(id: u32) -> io::Result<()> {
 /// [`io::ErrorKind::TimedOut`] when the daemon still holds it. It then waits at most 10 s for
 /// the kernel to free the device: a mount or an open file that still holds the stopped device
 /// fails the delete with [`io::ErrorKind::ResourceBusy`], and the kernel frees the device once
-/// they let go of it.
+/// they let go of it. Dropping the future stops the wait, so a delete whose caller went away
+/// never deletes a later device with the same id; nor does one that finds the id taken by a
+/// later device.
 pub async fn delete(id: u32, publish_wait: Duration) -> io::Result<()> {
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel = Cancel(Arc::clone(&cancelled));
     blocking(move || {
-        wait_released(&Path::new("/dev").join(format!("ublkc{id}")), publish_wait).map_err(|e| {
+        let was = node(id)?.map(|(n, _)| n);
+        wait_released(&cdev_path(id), publish_wait, &cancelled).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
                 io::Error::new(
                     e.kind(),
@@ -396,32 +455,22 @@ pub async fn delete(id: u32, publish_wait: Duration) -> io::Result<()> {
                 e
             }
         })?;
-        within(RELEASE_WAIT, move || {
-            Ctrl::open()?.cmd(ctrl::CMD_DEL_DEV, id, 0, None)
-        })
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
-                io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    format!(
-                        "the daemon of ublk device {id} let go of it, which a live daemon does after \
-                         its publish, but the delete did not finish within {RELEASE_WAIT:?}: a mount or an open file \
-                         still holds /dev/ublkb{id}, and the kernel frees it once they let go of it"
-                    ),
-                )
-            } else {
-                e
-            }
-        })
+        del_dev(id, was)
     })
     .await
 }
 
 /// Waits at most `wait` until no daemon holds the ublk character device `cdev`, which only one
-/// process may open at a time.
-fn wait_released(cdev: &Path, wait: Duration) -> io::Result<()> {
+/// process may open at a time; [`io::ErrorKind::Interrupted`] once `cancelled` is set.
+fn wait_released(cdev: &Path, wait: Duration, cancelled: &std::sync::atomic::AtomicBool) -> io::Result<()> {
     let t0 = Instant::now();
     loop {
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("the wait for {} was given up", cdev.display()),
+            ));
+        }
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -510,12 +559,40 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_device_has_no_age() {
-        assert_eq!(added_ago(987_654), Duration::ZERO);
+    fn a_missing_device_has_no_node() {
+        assert!(node(987_654).unwrap().is_none());
     }
 
     #[test]
     fn a_missing_character_device_is_released() {
-        wait_released(Path::new("/dev/ublkc987654"), Duration::ZERO).unwrap();
+        let no = std::sync::atomic::AtomicBool::new(false);
+        wait_released(Path::new("/dev/ublkc987654"), Duration::ZERO, &no).unwrap();
+    }
+
+    #[test]
+    fn a_wait_whose_caller_went_away_stops_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let yes = std::sync::atomic::AtomicBool::new(true);
+        let e = wait_released(dir.path(), Duration::from_secs(3600), &yes).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_delete_cancels_its_wait() {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop(Cancel(Arc::clone(&cancelled)));
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_node_tells_a_file_from_a_later_one_at_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c");
+        std::fs::write(&p, b"").unwrap();
+        let first = node_of(&std::fs::metadata(&p).unwrap());
+        let keep = dir.path().join("kept");
+        std::fs::rename(&p, &keep).unwrap();
+        std::fs::write(&p, b"").unwrap();
+        assert_ne!(node_of(&std::fs::metadata(&p).unwrap()), first);
     }
 }

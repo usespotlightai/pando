@@ -157,7 +157,9 @@ recover_auto() {
 }
 
 C=/dev/ublkc${A#/dev/ublkb}
-if cc -O2 -o "$W/ublk-add" "$HERE/ublk-add.c" 2>"$W/cc.log" && "$W/ublk-add" "${A#/dev/ublkb}" 2>>"$W/cc.log"; then
+if ! command -v cc >/dev/null || ! grep -qs UBLK_U_CMD_ADD_DEV /usr/include/linux/ublk_cmd.h; then
+	say "a device no daemon started: skipped, no cc or no ublk headers with UBLK_U_CMD_ADD_DEV"
+elif cc -O2 -o "$W/ublk-add" "$HERE/ublk-add.c" 2>"$W/cc.log" && "$W/ublk-add" "${A#/dev/ublkb}" 2>>"$W/cc.log"; then
 	recover_auto young
 	expect "a device added moments ago is in use" 3 "$W/young.json" '"kind":"in-use"' 'has not started'
 	touch -m -d '-1 min' "$C"

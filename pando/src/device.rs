@@ -932,6 +932,8 @@ mod linux {
         fn daemon(&self, id: u32) -> impl Future<Output = std::io::Result<Daemon>> + Send;
         /// Deletes stopped device `id` once no daemon holds it; see [`pando_linux::remove_stale`].
         fn remove_stale(&self, id: u32) -> impl Future<Output = std::io::Result<()>> + Send;
+        /// Where daemons leave why they could not publish, for the detach that waits for them.
+        fn control_dir(&self) -> &Path;
     }
 
     /// The devices of this host's kernel.
@@ -944,6 +946,10 @@ mod linux {
 
         fn remove_stale(&self, id: u32) -> impl Future<Output = std::io::Result<()>> + Send {
             pando_linux::remove_stale(id)
+        }
+
+        fn control_dir(&self) -> &Path {
+            Path::new(CONTROL_DIR)
         }
     }
 
@@ -989,10 +995,19 @@ mod linux {
     }
 
     /// Deletes stopped device `device`, number `id`, of `devs`, for a new attach; [`InUse`]
-    /// while a daemon may still hold it.
+    /// while a daemon may still hold it. It tells why the daemon that a cut-off detach stopped
+    /// could not publish, if it left that: this attach publishes what it left.
     async fn free_stale(devs: &impl Devices, id: u32, device: &Path, out: &Out) -> Result<()> {
         match devs.remove_stale(id).await {
             Ok(()) => {
+                if let Ok(e) = std::fs::read_to_string(publish_error(devs.control_dir(), id)) {
+                    out.err(format!(
+                        "{}: the daemon that served it last could not publish its branch: {}; this \
+                         attach publishes what it left",
+                        device.display(),
+                        e.trim_end()
+                    ));
+                }
                 out.err(format!(
                     "{}: no daemon served or held it since it was added or stopped, so it held no write; \
                      deleted it to attach afresh",
@@ -1575,15 +1590,20 @@ mod linux {
                 .daemon(id)
                 .await
                 .with_context(|| format!("state of {}", device.display()))?;
-            if last == Daemon::Dead {
-                return Ok(());
+            match last {
+                Daemon::Dead => return Ok(()),
+                Daemon::NoDevice | Daemon::Stopped => break,
+                Daemon::Alive => {}
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let d = device.display();
         Err(InUse(match last {
             Daemon::NoDevice => format!("there is no {d} to take over"),
-            Daemon::Stopped => format!("{d} stopped while this attach waited to take it over; attach again"),
+            Daemon::Stopped => format!(
+                "{d} serves no I/O, so there is nothing to take over; `attach --recover=auto` deletes it \
+                 and attaches afresh"
+            ),
             Daemon::Alive | Daemon::Dead => format!(
                 "the daemon of {d} is alive; recover only a device whose daemon died. `pando status \
                  --device {d}` asks it how it stands, and `pando detach --device {d}` stops it"
@@ -2176,6 +2196,7 @@ mod linux {
             state: std::sync::Mutex<Daemon>,
             busy: bool,
             removed: std::sync::atomic::AtomicBool,
+            control: tempfile::TempDir,
         }
 
         impl FakeDevices {
@@ -2184,6 +2205,7 @@ mod linux {
                     state: std::sync::Mutex::new(state),
                     busy,
                     removed: std::sync::atomic::AtomicBool::new(false),
+                    control: tempfile::tempdir().unwrap(),
                 }
             }
 
@@ -2207,6 +2229,10 @@ mod linux {
                 self.removed.store(true, std::sync::atomic::Ordering::SeqCst);
                 *self.state.lock().unwrap() = Daemon::NoDevice;
                 std::future::ready(Ok(()))
+            }
+
+            fn control_dir(&self) -> &Path {
+                self.control.path()
             }
         }
 
@@ -2238,6 +2264,34 @@ mod linux {
                 said[0].starts_with("/dev/ublkb7: no daemon served or held it"),
                 "{said:?}"
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_stopped_device_tells_why_its_last_daemon_could_not_publish() {
+            let devs = FakeDevices::new(Daemon::Stopped, false);
+            std::fs::write(publish_error(devs.control_dir(), 7), "publish c: refused\n").unwrap();
+
+            let (r, said) = takes(&devs, Recover::Auto).await;
+
+            assert!(!r.unwrap());
+            assert!(
+                said.iter()
+                    .any(|l| l.contains("could not publish its branch: publish c: refused;")),
+                "{said:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_takeover_of_a_device_that_is_not_there_fails_at_once() {
+            let began = tokio::time::Instant::now();
+
+            let e = takes(&FakeDevices::new(Daemon::NoDevice, false), Recover::Always)
+                .await
+                .0
+                .unwrap_err();
+
+            assert!(format!("{e:#}").contains("there is no /dev/ublkb7"), "{e:#}");
+            assert_eq!(began.elapsed(), Duration::ZERO);
         }
 
         #[tokio::test(start_paused = true)]

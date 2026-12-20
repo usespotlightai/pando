@@ -384,8 +384,13 @@ impl Inner {
     }
 
     /// Stops the log, waits for a record in flight, and records in the ref that this writer
-    /// appends no more records. Only once every flush is published; otherwise it does nothing.
+    /// appends no more records. Only once every flush is published and this writer has taken
+    /// the branch, whose ref version it needs; otherwise, or once it is fenced or stopped, it
+    /// does nothing.
     pub(super) async fn close_log(&self) -> Result<()> {
+        if !self.taken(&mut self.stop.subscribe()).await {
+            return Ok(());
+        }
         let seq = self.mem.lock().flush_seq;
         if *self.uploaded_seq.borrow() < seq {
             return Ok(());
@@ -937,6 +942,35 @@ mod tests {
         assert!(log_keys(&store).is_empty(), "no seal");
         assert_eq!(read(&b, data(7).len()).await, data(7));
         b.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_right_after_the_open_waits_for_the_generation_take() {
+        let (ports, store, _) = sim::ports(15);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let key = keys::reference("main");
+        store.hold(StoreOp::Update, &key);
+        let cache = Arc::new(Cache::open(&ports, Path::new("/a/cache")).await.unwrap());
+        let a = Volume::open_logged(&ports, cache, Path::new("/a"), "main", LogMode::Behind)
+            .await
+            .unwrap();
+        a.checkpoint().await.unwrap();
+
+        let (closed, ()) = tokio::join!(a.close_log(), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            store.release(StoreOp::Update, &key);
+        });
+
+        closed.unwrap();
+        a.wait_generation()
+            .await
+            .expect("the close did not fence the generation take");
+        let r = reference(&ports).await;
+        assert!(
+            r.log.is_some_and(|l| l.closed && l.generation == r.generation),
+            "{r:?}"
+        );
+        a.close().await;
     }
 
     async fn record_waits_while_published(ports: &Ports, store: &SimStore, seed: u8) -> Volume {
