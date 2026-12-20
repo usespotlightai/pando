@@ -76,13 +76,13 @@ use crate::serve::Answered;
 
 /// The control socket of `pando volume`.
 const CONTROL_SOCKET: &str = "/run/pando-volume/control.sock";
-/// How long the release after the last unmount waits for the branch to be published. Nothing
-/// tries it again, and a mount meanwhile must wait for it, so it waits for as long as a publish
-/// may take.
+/// How long the release after the last unmount, or at a stop, waits for the branch to be
+/// published. Nothing tries it again, and a mount meanwhile must wait for it, so it waits for as
+/// long as a publish may take.
 const PUBLISH_WAIT: &str = "24h";
 /// How long any other release waits for the branch to be published: a recovery tries again
-/// with its backoff, a remove's caller tries again, and a mount or a checkpoint fails, so none
-/// holds the volume for long. A detach tried again waits for the same publish.
+/// with its backoff, the caller of a remove or a checkpoint tries again, and a mount fails, so
+/// none holds the volume for long. A detach tried again waits for the same publish.
 const RETRIED_PUBLISH_WAIT: &str = "5m";
 /// How long a remove waits for the release of a volume still attached before it answers "try
 /// again"; Docker gives a call one to two minutes.
@@ -601,7 +601,7 @@ impl<H: Host> Plugin<H> {
                     return;
                 }
             }
-            match self.release(&v, Release::Always).await {
+            match self.release(&v, Release::Always, RETRIED_PUBLISH_WAIT).await {
                 Ok(()) => return,
                 Err(e) => eprintln!(
                     "volume {}: publish what the last plugin left: {e:#}; trying again in {wait:?}",
@@ -693,7 +693,11 @@ impl<H: Host> Plugin<H> {
                 Some(g) => g,
                 None => Arc::clone(&v.ops).lock_owned().await,
             };
-            let ok = match me.release(&v, which).await {
+            let wait = match which {
+                Release::Idle => PUBLISH_WAIT,
+                Release::Always => RETRIED_PUBLISH_WAIT,
+            };
+            let ok = match me.release(&v, which, wait).await {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("volume {name}: {e:#}");
@@ -1146,7 +1150,7 @@ impl<H: Host> Plugin<H> {
         }
         .await;
         if let Err(e) = mounted {
-            if let Err(re) = self.release(v, Release::Always).await {
+            if let Err(re) = self.release(v, Release::Always, RETRIED_PUBLISH_WAIT).await {
                 eprintln!("volume {}: {re:#}", r.name);
             }
             return Err(e);
@@ -1156,9 +1160,9 @@ impl<H: Host> Plugin<H> {
 
     /// Unmounts volume `v` and detaches it, which publishes its branch, attaching it first when
     /// no daemon serves it, as after a reboot, so the writes the host holds reach the store.
-    /// Clears `attached` and the mounts once the store has every write. The caller holds
-    /// `v.ops`.
-    async fn release(&self, v: &Volume, which: Release) -> Result<()> {
+    /// Clears `attached` and the mounts once the store has every write. The detach waits `wait`
+    /// for the publish. The caller holds `v.ops`.
+    async fn release(&self, v: &Volume, which: Release, wait: &str) -> Result<()> {
         let (r, live) = {
             let mut s = v.slot.lock().await;
             let r = match s.record.clone() {
@@ -1189,10 +1193,6 @@ impl<H: Host> Plugin<H> {
         self.ensure_attached(&r).await?;
         let [how, at] = self.served(&r)?;
         let tag = format!("volume {}", r.name);
-        let wait = match which {
-            Release::Idle => PUBLISH_WAIT,
-            Release::Always => RETRIED_PUBLISH_WAIT,
-        };
         self.run(
             &r.store,
             &tag,
@@ -1423,7 +1423,7 @@ impl<H: Host> Driver for Plugin<H> {
         if live && r.mounts.is_empty() {
             // Mounted for no one, as it waits out its idle time: released, unless a mount
             // joins it first, so that the checkpoint is the same as of a released volume.
-            if let Err(e) = self.release(&v, Release::Idle).await {
+            if let Err(e) = self.release(&v, Release::Idle, RETRIED_PUBLISH_WAIT).await {
                 eprintln!("volume {volume}: release it for a checkpoint: {e:#}; publishing it attached");
                 self.watch_again(&v).await;
             }
@@ -1443,7 +1443,7 @@ impl<H: Host> Driver for Plugin<H> {
             )
             .await?;
         } else if r.attached {
-            self.release(&v, Release::Always).await?;
+            self.release(&v, Release::Always, RETRIED_PUBLISH_WAIT).await?;
         }
         let events = self
             .run(
@@ -2470,6 +2470,20 @@ mod tests {
 
         assert_eq!(publish_waits(&p), [RETRIED_PUBLISH_WAIT]);
         assert!(record(&p, "v").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_of_an_idle_volume_waits_minutes_for_its_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, _) = idle(dir.path()).await;
+
+        p.checkpoint("v", "c1", &stays()).await.unwrap();
+
+        assert_eq!(
+            publish_waits(&p),
+            [RETRIED_PUBLISH_WAIT],
+            "its caller tries again"
+        );
     }
 
     #[tokio::test(start_paused = true)]

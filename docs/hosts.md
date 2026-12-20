@@ -190,8 +190,9 @@ undone, so a timed-out mount leaves no mount behind. `docker volume rm` never wa
 publish of another call: while one runs, Docker reports the volume in use, so a retry finishes
 the remove. Docker removes only a volume no container refers to, so the remove itself unmounts
 and publishes a volume that is still attached, as one in its 30 s, or still recorded as
-mounted, and then removes it; if that takes longer than 50 s, Docker reports the volume in use
-and a retry removes it. The remove deletes
+mounted, and then removes it; if that takes longer than 50 s, Docker reports the volume in use,
+and so does each retry while the release goes on in the background, for at most 5 min a try; a
+retry once it ends goes on with the remove. The remove deletes
 the branch from the store when the plugin made it, from `from`, `checkpoint` or `size`; a
 branch the store held before the volume stays, as do checkpoints. `docker volume inspect` shows
 which in `remove_deletes_branch`.
