@@ -17,6 +17,14 @@ MNT=$W/mnt
 HERE=$(dirname "$0")
 pid=
 holder=
+# drop_node: removes $A once its device is gone, since devtmpfs leaves a node it did not make.
+drop_node() {
+	for _ in $(seq 100); do
+		[[ -e /sys/block/${A#/dev/} ]] || break
+		sleep 0.1
+	done
+	[[ -e /sys/block/${A#/dev/} ]] || rm -f "$A"
+}
 stopall() {
 	[[ -n $holder ]] && kill "$holder" 2>/dev/null
 	mountpoint -q "$MNT" && umount -l "$MNT"
@@ -26,6 +34,7 @@ stopall() {
 		wait "$pid" 2>/dev/null
 	}
 	pid=
+	drop_node
 }
 trap 'stopall; rm -rf "$W"' EXIT
 rm -rf "$W"
@@ -196,6 +205,7 @@ elif cc -O2 -o "$W/ublk-add" "$HERE/ublk-add.c" 2>"$W/cc.log" && "$W/ublk-add" "
 			'"event":"detached"'
 		exited "$pid" 300 && wait "$pid"
 		pid=
+		drop_node
 	else
 		check "a device no daemon started is deleted and the branch attached afresh" \
 			"exit $rc: $(tail -2 "$W/stale.log" | tr '\n' ' ' || true)"
