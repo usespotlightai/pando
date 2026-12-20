@@ -76,8 +76,14 @@ use crate::serve::Answered;
 
 /// The control socket of `pando volume`.
 const CONTROL_SOCKET: &str = "/run/pando-volume/control.sock";
-/// How long the last unmount waits for the branch to be published.
+/// How long the release after the last unmount waits for the branch to be published. Nothing
+/// tries it again, and a mount meanwhile must wait for it, so it waits for as long as a publish
+/// may take.
 const PUBLISH_WAIT: &str = "24h";
+/// How long any other release waits for the branch to be published: a recovery tries again
+/// with its backoff, a remove's caller tries again, and a mount or a checkpoint fails, so none
+/// holds the volume for long. A detach tried again waits for the same publish.
+const RETRIED_PUBLISH_WAIT: &str = "5m";
 /// How long a remove waits for the release of a volume still attached before it answers "try
 /// again"; Docker gives a call one to two minutes.
 const REMOVE_WAIT: Duration = Duration::from_secs(50);
@@ -612,10 +618,11 @@ impl<H: Host> Plugin<H> {
     }
 
     /// Stops the plugin once no call is under way: an idle timer that ends from now on does
-    /// nothing, and each volume mounted for no one, as one waiting out its idle time, is
-    /// released, all at once. Returns the releases and recoveries to wait for. A release a
-    /// timer started is waited for too, since the one started here waits for its `ops` lock.
-    fn stop(&self) -> JoinSet<()> {
+    /// nothing, and each volume attached and mounted for no one, as one waiting out its idle
+    /// time, is released, all at once. Returns the releases and recoveries to wait for. A
+    /// release a timer started is waited for too, since the one started here waits for its
+    /// `ops` lock.
+    async fn stop(&self) -> JoinSet<()> {
         self.stopping.store(true, Ordering::SeqCst);
         self.halt.send_replace(true);
         let volumes: Vec<(String, Arc<Volume>)> = self
@@ -626,7 +633,13 @@ impl<H: Host> Plugin<H> {
             .map(|(n, v)| (n.clone(), Arc::clone(v)))
             .collect();
         for (name, v) in volumes {
-            drop(self.start_release(&name, v, Release::Idle, None));
+            let idle = {
+                let s = v.slot.lock().await;
+                s.live.is_some() && s.record.as_ref().is_some_and(|r| r.mounts.is_empty())
+            };
+            if idle {
+                drop(self.start_release(&name, v, Release::Idle, None));
+            }
         }
         std::mem::take(&mut *self.releases.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -635,12 +648,15 @@ impl<H: Host> Plugin<H> {
     /// and recoveries under way; it leaves those still running then, whose records let the next
     /// start finish them. Returns how many it left.
     async fn wind_down(&self, deadline: tokio::time::Instant) -> usize {
-        let mut set = self.stop();
+        let mut set = self.stop().await;
         while set.try_join_next().is_some() {}
         if set.is_empty() {
             return 0;
         }
-        eprintln!("stopping: waiting for {} releases", set.len());
+        eprintln!(
+            "stopping: waiting for {} releases and recoveries under way",
+            set.len()
+        );
         let _ = tokio::time::timeout_at(deadline, async { while set.join_next().await.is_some() {} }).await;
         while set.try_join_next().is_some() {}
         let left = set.len();
@@ -1173,6 +1189,10 @@ impl<H: Host> Plugin<H> {
         self.ensure_attached(&r).await?;
         let [how, at] = self.served(&r)?;
         let tag = format!("volume {}", r.name);
+        let wait = match which {
+            Release::Idle => PUBLISH_WAIT,
+            Release::Always => RETRIED_PUBLISH_WAIT,
+        };
         self.run(
             &r.store,
             &tag,
@@ -1181,7 +1201,7 @@ impl<H: Host> Plugin<H> {
                 how.as_os_str(),
                 at.as_os_str(),
                 "--publish-wait".as_ref(),
-                PUBLISH_WAIT.as_ref(),
+                wait.as_ref(),
             ],
         )
         .await
@@ -2256,7 +2276,7 @@ mod tests {
         p.mount("x", "c", &stays()).await.unwrap();
         p.unmount("x", "c").await.unwrap();
 
-        let mut releases = p.stop();
+        let mut releases = p.stop().await;
         while releases.join_next().await.is_some() {}
 
         let st = p.host.state().clone();
@@ -2408,6 +2428,63 @@ mod tests {
         let began = tokio::time::Instant::now();
         assert_eq!(p.wind_down(began + RELEASE_STOP_WAIT).await, 0);
         assert_eq!(began.elapsed(), Duration::ZERO, "nothing under way: no wait");
+    }
+
+    /// The `--publish-wait` of each detach the plugin sent.
+    fn publish_waits(p: &Plugin<Fake>) -> Vec<String> {
+        p.host
+            .state()
+            .ran
+            .iter()
+            .filter(|c| c.starts_with("detach"))
+            .filter_map(|c| c.split_once("--publish-wait ").map(|(_, w)| w.to_owned()))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recovery_waits_minutes_for_the_publish_and_an_idle_release_waits_it_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = left_attached(dir.path(), 0).await;
+        settle(&p).await;
+        assert!(!record(&p, "v").unwrap().attached);
+        assert_eq!(
+            publish_waits(&p),
+            [RETRIED_PUBLISH_WAIT],
+            "the recovery tries again"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (p, _) = idle(dir.path()).await;
+        tokio::time::sleep(RELEASE_AFTER).await;
+        settle(&p).await;
+        assert!(!record(&p, "v").unwrap().attached);
+        assert_eq!(publish_waits(&p), [PUBLISH_WAIT], "nothing tries it again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remove_of_an_attached_volume_waits_minutes_for_the_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, _) = idle(dir.path()).await;
+
+        p.remove("v").await.unwrap();
+
+        assert_eq!(publish_waits(&p), [RETRIED_PUBLISH_WAIT]);
+        assert!(record(&p, "v").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_starts_releases_only_for_the_idle_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, _) = idle(dir.path()).await;
+        new_volume(&p, "mounted").await;
+        p.mount("mounted", "c", &stays()).await.unwrap();
+        new_volume(&p, "detached").await;
+        let held = p.host.detach.write().await;
+
+        let releases = p.stop().await;
+
+        assert_eq!(releases.len(), 1, "only v is attached and mounted for no one");
+        drop(held);
     }
 
     #[test]
