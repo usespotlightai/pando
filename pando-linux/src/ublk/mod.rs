@@ -251,21 +251,117 @@ pub async fn daemon_dead(id: u32) -> io::Result<bool> {
 pub enum Daemon {
     /// There is no device `id`, as after a reboot.
     NoDevice,
-    /// A daemon serves the device, or one is starting it.
+    /// A daemon serves the device.
     Alive,
     /// The daemon died: ublk holds the device's I/O (quiesced) or fails it.
     Dead,
+    /// No daemon serves the device: it was added but not started, or stopped but not deleted.
+    /// It has no block device and holds no I/O. A daemon may still hold it while it starts the
+    /// device or publishes its branch after a stop; [`remove_stale`] deletes it once none does.
+    Stopped,
 }
 
 /// What serves device `id`.
 pub async fn daemon(id: u32) -> io::Result<Daemon> {
     blocking(move || match Ctrl::open()?.info(id) {
-        Ok(i) if i.state == ctrl::STATE_QUIESCED || i.state == ctrl::STATE_FAIL_IO => Ok(Daemon::Dead),
-        Ok(_) => Ok(Daemon::Alive),
+        Ok(i) => Ok(state_daemon(i.state)),
         Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(Daemon::NoDevice),
         Err(e) => Err(e),
     })
     .await
+}
+
+/// What serves a device in ublk state `state`. A state this code does not know is taken for a
+/// live daemon, which nothing takes over or deletes.
+fn state_daemon(state: u16) -> Daemon {
+    match state {
+        ctrl::STATE_QUIESCED | ctrl::STATE_FAIL_IO => Daemon::Dead,
+        ctrl::STATE_DEAD => Daemon::Stopped,
+        _ => Daemon::Alive,
+    }
+}
+
+/// How long a device must have been there before [`remove_stale`] takes it for one no daemon
+/// starts: a daemon opens the character device within moments of adding the device.
+pub const STALE_AGE: Duration = Duration::from_secs(30);
+
+/// Deletes [`Daemon::Stopped`] device `id` that no process holds, as a daemon stopped while it
+/// started the device leaves it, or a detach cut off after its stop. Such a device never served
+/// I/O, or its daemon took every request before the stop removed its block device, so it holds
+/// no write. Fails with [`io::ErrorKind::ResourceBusy`] and leaves the device as it is when it
+/// is not stopped, when it was added less than [`STALE_AGE`] ago, or while a process holds
+/// `/dev/ublkcN`: a daemon starting it, or publishing its branch after a stop. It holds the
+/// character device while it checks the state again, so no daemon starts the device meanwhile.
+/// A device that is gone already is fine.
+pub async fn remove_stale(id: u32) -> io::Result<()> {
+    blocking(move || {
+        let busy = |why: String| io::Error::new(io::ErrorKind::ResourceBusy, why);
+        let not_stopped = |state: u16| {
+            busy(format!(
+                "ublk device {id} is in state {state}, so a daemon serves it or holds its I/O"
+            ))
+        };
+        let mut c = Ctrl::open()?;
+        match c.info(id) {
+            Ok(i) if i.state == ctrl::STATE_DEAD => {}
+            Ok(i) => return Err(not_stopped(i.state)),
+            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        if Path::new(&format!("/sys/block/ublkb{id}")).exists() {
+            return Err(busy(format!("ublk device {id} still has its block device")));
+        }
+        let age = added_ago(id);
+        if age < STALE_AGE {
+            return Err(busy(format!(
+                "ublk device {id} was added {age:.0?} ago and has not started: a daemon may be starting it"
+            )));
+        }
+        let cdev = Path::new("/dev").join(format!("ublkc{id}"));
+        let held = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&cdev)
+        {
+            Ok(f) => Some(f),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                return Err(busy(format!(
+                    "a process holds {}: a daemon starting the device, or publishing its branch after a stop",
+                    cdev.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        match c.info(id) {
+            Ok(i) if i.state == ctrl::STATE_DEAD => {}
+            Ok(i) => return Err(not_stopped(i.state)),
+            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        drop(held);
+        within(RELEASE_WAIT, move || {
+            match Ctrl::open()?.cmd(ctrl::CMD_DEL_DEV, id, 0, None) {
+                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(()),
+                r => r,
+            }
+        })
+    })
+    .await
+}
+
+/// How long ago device `id` was added, as the age of its character device tells; zero when it
+/// cannot tell.
+fn added_ago(id: u32) -> Duration {
+    [
+        format!("/dev/ublkc{id}"),
+        format!("/sys/class/ublk-char/ublkc{id}/dev"),
+    ]
+    .iter()
+    .find_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    .and_then(|t| t.elapsed().ok())
+    .unwrap_or_default()
 }
 
 /// Sets the size of started device `id` to `size` bytes, a multiple of 4 KiB. The volume it
@@ -398,6 +494,24 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(e.to_string(), "no");
+    }
+
+    #[test]
+    fn only_a_stopped_device_reads_as_stopped() {
+        assert_eq!(state_daemon(ctrl::STATE_DEAD), Daemon::Stopped);
+        assert_eq!(state_daemon(1), Daemon::Alive, "live");
+        assert_eq!(state_daemon(ctrl::STATE_QUIESCED), Daemon::Dead);
+        assert_eq!(state_daemon(ctrl::STATE_FAIL_IO), Daemon::Dead);
+        assert_eq!(
+            state_daemon(9),
+            Daemon::Alive,
+            "a state this code does not know is left alone"
+        );
+    }
+
+    #[test]
+    fn a_missing_device_has_no_age() {
+        assert_eq!(added_ago(987_654), Duration::ZERO);
     }
 
     #[test]

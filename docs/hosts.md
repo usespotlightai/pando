@@ -213,9 +213,23 @@ over, or the FUSE mount (see Frontends), so the containers on it wait rather tha
 of either is the same. `install.sh --restart` restarts both.
 After a reboot, the units and Docker start again; a volume a container still mounts attaches
 again at the next mount, and one that held writes the store did not is attached and published
-at the plugin's start. Each volume's record in `/var/lib/pando-volume/volumes` is written before
-each step that changes the host, so a crash at any point leaves a record the next plugin can
-finish from.
+at the plugin's start; while that fails the plugin tries again after 1 min, then twice as long
+each time up to 1 h, logging each try, and a mount or remove of the volume may go on meanwhile.
+Each volume's record in `/var/lib/pando-volume/volumes` is written before each step that
+changes the host, so a crash at any point leaves a record the next plugin can finish from. A
+stop of the plugin waits at most 30 s for Docker's and `pando volume`'s calls under way, then
+waits for the publishes and detaches, its own among them, until 4 min after the signal, within
+the unit's 5 min `TimeoutStopSec`; a recovery waiting to try again ends at once. What is left
+then, the next start finishes. A watch whose attach keeps failing waits twice as long
+after each failure, up to 1 min, and logs the first failure, a different one, and the count
+each time it doubles.
+
+A ublk device left added but never started, as when `pando-serve@<store>` stops while it
+attaches a volume, or stopped but not deleted, as when a detach is cut off, serves no I/O and
+holds no write. `attach --recover=auto` deletes it and attaches the branch afresh, once the
+device is at least 30 s old and no process holds `/dev/ublkcN`; until then it fails with
+`in-use` and the plugin tries again. `pando detach --device /dev/ublkbN` deletes such
+a device too.
 
 **Frontends.** The plugin uses a ublk device per volume, numbered from 4096 (`--first-device`)
 so that `pando-attach@` units keep the lower numbers. On a host without ublk it serves each

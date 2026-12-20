@@ -26,6 +26,8 @@ pub(crate) const F_CMD_IOCTL_ENCODE: u64 = 1 << 6;
 pub(crate) const F_UPDATE_SIZE: u64 = 1 << 10;
 pub(crate) const F_NO_AUTO_PART_SCAN: u64 = 1 << 18;
 
+/// Not serving: added but not started yet, or stopped. It has no block device.
+pub(crate) const STATE_DEAD: u16 = 0;
 pub(crate) const STATE_QUIESCED: u16 = 2;
 pub(crate) const STATE_FAIL_IO: u16 = 3;
 
@@ -55,6 +57,9 @@ pub(crate) struct Info {
     pub(crate) queues: u16,
     pub(crate) depth: u16,
     pub(crate) state: u16,
+    /// The process the last `START_DEV` or `END_USER_RECOVERY` named; 0 or -1 when none did
+    /// or the device stopped, depending on the kernel.
+    pub(crate) pid: i32,
 }
 
 impl Info {
@@ -64,6 +69,7 @@ impl Info {
             queues: u16_at(0),
             depth: u16_at(2),
             state: u16_at(4),
+            pid: i32::from_le_bytes([b[16], b[17], b[18], b[19]]),
         }
     }
 }
@@ -239,7 +245,8 @@ mod tests {
             Info {
                 queues: 2,
                 depth: 64,
-                state: 0
+                state: 0,
+                pid: 0
             }
         );
         assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), 3);

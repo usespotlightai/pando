@@ -16,13 +16,21 @@
 //! are; it releases each volume waiting out its idle time, as Docker stops before it and `pando
 //! serve` after it. A restart of `pando serve` drains them and leaves their devices; the plugin
 //! checks each mounted volume every few seconds and attaches it again with `--recover=auto`, which
-//! takes the device over, or the FUSE mount whose connection systemd kept for the new daemon.
+//! takes the device over, or the FUSE mount whose connection systemd kept for the new daemon. An
+//! attach that fails again and again waits longer each time, and says so once, not at every try.
 //!
 //! Each volume has a record, `<root>/volumes/<volume>.json`, written before each step that
 //! changes the host, so a plugin that restarts finds what it left: it watches each volume
 //! still mounted, and publishes and detaches each volume it attached but that is no longer
-//! mounted, as after a reboot. A volume still mounted for no one, as a crash leaves one
-//! waiting out its idle time, waits it out again.
+//! mounted, as after a reboot, trying again with a growing wait while that fails. A volume
+//! still mounted for no one, as a crash leaves one waiting out its idle time, waits it out
+//! again.
+//!
+//! A stop of the plugin waits at most [`STOP_WAIT`] for the calls under way, then publishes and
+//! detaches the volumes mounted for no one, and waits for those and the other releases until
+//! [`RELEASE_STOP_WAIT`] after the signal, within systemd's 5 min `TimeoutStopSec`. A recovery
+//! waiting to try again ends at once. Whatever is left then, the records let the next start
+//! finish.
 //!
 //! Docker gives a call one to two minutes, while a publish can take longer. So no call of
 //! Docker's waits for another call's publish: a mount waits only while Docker does and keeps
@@ -83,8 +91,21 @@ const SERVE_WAIT: Duration = Duration::from_secs(90);
 
 /// How often a waiting request tries the store's daemon again.
 const SERVE_RETRY: Duration = Duration::from_secs(1);
-/// How often an attach that finds the device's daemon alive tries again, `WATCH_EVERY` apart.
-const ATTACH_TRIES: u32 = 30;
+/// How long an attach that finds the device held by a daemon tries again, `WATCH_EVERY` apart.
+const ATTACH_WAIT: Duration = Duration::from_secs(60);
+/// The longest the watch waits between attaches that fail in a row: it doubles from
+/// [`WATCH_EVERY`].
+const WATCH_BACKOFF: Duration = Duration::from_secs(60);
+/// How long after a failed recovery at the plugin's start it is tried again; the wait doubles
+/// after each failure, up to [`RECOVER_BACKOFF`].
+const RECOVER_RETRY: Duration = Duration::from_secs(60);
+const RECOVER_BACKOFF: Duration = Duration::from_secs(3600);
+/// How long a stop of the plugin waits for the calls under way before it leaves them.
+const STOP_WAIT: Duration = Duration::from_secs(30);
+/// How long after the signal a stop of the plugin waits for the releases under way, those it
+/// starts for the volumes mounted for no one among them, before it leaves them: within the 5 min
+/// `TimeoutStopSec` of `pando-volume.service`, with room for [`STOP_WAIT`] and the exit.
+const RELEASE_STOP_WAIT: Duration = Duration::from_secs(240);
 
 /// How the plugin serves volumes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -330,10 +351,13 @@ struct Plugin<H> {
     /// Set once the plugin stops: an idle timer that ends then leaves its volume to the
     /// recovery of the next plugin.
     stopping: AtomicBool,
+    /// Turns true once the plugin stops, which ends a recovery that waits to try again.
+    halt: tokio::sync::watch::Sender<bool>,
 }
 
-/// Runs the plugin until SIGTERM or SIGINT; then it answers the requests under way, waits for
-/// the detaches it started, and exits. The attaches stay with `pando serve`.
+/// Runs the plugin until SIGTERM or SIGINT; then it answers the requests under way for at most
+/// [`STOP_WAIT`], releases the volumes mounted for no one, waits for the releases until
+/// [`RELEASE_STOP_WAIT`] after the signal, and exits. The attaches stay with `pando serve`.
 pub(crate) async fn plugin(args: PluginArgs) -> Result<ExitCode> {
     let fuse = match args.frontend {
         Frontend::Fuse => true,
@@ -388,22 +412,30 @@ pub(crate) async fn plugin(args: PluginArgs) -> Result<ExitCode> {
         _ = int.recv() => {}
     }
     device::notify("STOPPING=1");
+    let signalled = tokio::time::Instant::now();
     // Set before Docker's calls finish, so no idle timer starts a release meanwhile; `stop()`
     // sets it again before it releases the idle volumes.
     p.stopping.store(true, Ordering::SeqCst);
+    p.halt.send_replace(true);
     stop.send_replace(true);
-    let _ = docker.await;
-    let _ = control.await;
-    let _ = std::fs::remove_file(&p.args.plugin_socket);
-    let _ = std::fs::remove_file(&p.args.control);
-    let mut releases = p.stop();
-    if !releases.is_empty() {
-        eprintln!("stopping: waiting for {} detaches", releases.len());
-        tokio::select! {
-            () = async { while releases.join_next().await.is_some() {} } => {}
-            _ = term.recv() => {}
-            _ = int.recv() => {}
+    let wound_down = async {
+        if tokio::time::timeout(STOP_WAIT, async {
+            let _ = docker.await;
+            let _ = control.await;
+        })
+        .await
+        .is_err()
+        {
+            eprintln!("stopping: left the calls still under way after {STOP_WAIT:?}");
         }
+        let _ = std::fs::remove_file(&p.args.plugin_socket);
+        let _ = std::fs::remove_file(&p.args.control);
+        p.wind_down(signalled + RELEASE_STOP_WAIT).await;
+    };
+    tokio::select! {
+        () = wound_down => {}
+        _ = term.recv() => {}
+        _ = int.recv() => {}
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -461,6 +493,7 @@ impl<H: Host> Plugin<H> {
             records: std::sync::Mutex::default(),
             releases: std::sync::Mutex::default(),
             stopping: AtomicBool::new(false),
+            halt: tokio::sync::watch::Sender::new(false),
         });
         let recovering = p.load()?;
         for (v, ops, record) in recovering {
@@ -528,7 +561,10 @@ impl<H: Host> Plugin<H> {
 
     /// Picks up a volume that was attached when the last plugin stopped: watches it while its
     /// file system is still mounted, and lets it wait out its idle time if no one mounts it,
-    /// or else publishes and detaches it.
+    /// or else publishes and detaches it. A release that fails is tried again after
+    /// [`RECOVER_RETRY`], then after twice as long each time, up to [`RECOVER_BACKOFF`], with
+    /// one line each time; the volume's `ops` lock is free meanwhile, a mount or a release of
+    /// the volume in between ends the recovery, and so does a stop of the plugin.
     async fn recover(&self, v: Arc<Volume>, ops: OwnedMutexGuard<()>, r: Record) {
         if self.host.is_mountpoint(&self.mount_dir(&r.name)) {
             let idle = {
@@ -546,8 +582,32 @@ impl<H: Host> Plugin<H> {
             }
             return;
         }
-        if let Err(e) = self.release(&v, Release::Always).await {
-            eprintln!("volume {}: publish what the last plugin left: {e:#}", r.name);
+        let (mut ops, mut wait) = (Some(ops), RECOVER_RETRY);
+        let mut halt = self.halt.subscribe();
+        loop {
+            let held = match ops.take() {
+                Some(g) => g,
+                None => Arc::clone(&v.ops).lock_owned().await,
+            };
+            {
+                let s = v.slot.lock().await;
+                if s.live.is_some() || !s.record.as_ref().is_some_and(|r| r.attached) {
+                    return;
+                }
+            }
+            match self.release(&v, Release::Always).await {
+                Ok(()) => return,
+                Err(e) => eprintln!(
+                    "volume {}: publish what the last plugin left: {e:#}; trying again in {wait:?}",
+                    r.name
+                ),
+            }
+            drop(held);
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                _ = halt.wait_for(|h| *h) => return,
+            }
+            wait = (wait * 2).min(RECOVER_BACKOFF);
         }
     }
 
@@ -557,6 +617,7 @@ impl<H: Host> Plugin<H> {
     /// timer started is waited for too, since the one started here waits for its `ops` lock.
     fn stop(&self) -> JoinSet<()> {
         self.stopping.store(true, Ordering::SeqCst);
+        self.halt.send_replace(true);
         let volumes: Vec<(String, Arc<Volume>)> = self
             .volumes
             .lock()
@@ -568,6 +629,25 @@ impl<H: Host> Plugin<H> {
             drop(self.start_release(&name, v, Release::Idle, None));
         }
         std::mem::take(&mut *self.releases.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Stops the plugin as [`Plugin::stop`] does, and waits until `deadline` for the releases
+    /// and recoveries under way; it leaves those still running then, whose records let the next
+    /// start finish them. Returns how many it left.
+    async fn wind_down(&self, deadline: tokio::time::Instant) -> usize {
+        let mut set = self.stop();
+        while set.try_join_next().is_some() {}
+        if set.is_empty() {
+            return 0;
+        }
+        eprintln!("stopping: waiting for {} releases", set.len());
+        let _ = tokio::time::timeout_at(deadline, async { while set.join_next().await.is_some() {} }).await;
+        while set.try_join_next().is_some() {}
+        let left = set.len();
+        if left > 0 {
+            eprintln!("stopping: left {left} releases unfinished; the next start finishes them");
+        }
+        left
     }
 
     /// Runs `work` on its own task, which the plugin waits for when it stops.
@@ -819,8 +899,10 @@ impl<H: Host> Plugin<H> {
     /// over a ublk device that a daemon left, or a FUSE mount whose connection systemd kept, and
     /// fails with [`Failure::InUse`] while a live daemon serves the ublk device already. The FUSE
     /// directory is never looked into, since a mount no daemon serves yet would hold the look
-    /// until one does.
-    async fn attach(&self, r: &Record) -> Result<()> {
+    /// until one does. What `pando serve` says goes to standard error, except when the attach
+    /// fails as `said`, the last failure of the caller's attaches, did; `said` becomes this
+    /// attach's failure, or empty.
+    async fn attach(&self, r: &Record, said: &mut String) -> Result<()> {
         if r.fuse {
             let dir = self.fuse_dir(&r.name);
             match std::fs::create_dir(&dir) {
@@ -843,37 +925,50 @@ impl<H: Host> Plugin<H> {
         ];
         let tag = format!("volume {}", r.name);
         let mut req = self.send(&r.store, &args).await?;
-        let mut events = Vec::new();
+        let (mut events, mut lines) = (Vec::new(), Vec::new());
+        let tell = |lines: &mut Vec<String>| {
+            for l in lines.drain(..) {
+                eprintln!("{tag}: {l}");
+            }
+        };
         loop {
             match req.answered().await? {
                 Answered::Out(l) => {
                     let v: Value =
                         serde_json::from_str(&l).with_context(|| format!("pando answered {l:?}"))?;
                     if v["event"] == "attached" {
+                        tell(&mut lines);
+                        said.clear();
                         return Ok(());
                     }
                     events.push(v);
                 }
-                Answered::Err(l) => eprintln!("{tag}: {l}"),
+                Answered::Err(l) => lines.push(l),
                 Answered::Exit(code) => {
-                    return Err(failed(code, &events, &args)).with_context(|| format!("attach {}", r.branch));
+                    let e = failed(code, &events, &args).context(format!("attach {}", r.branch));
+                    let now = format!("{e:#}");
+                    if now != *said {
+                        tell(&mut lines);
+                        *said = now;
+                    }
+                    return Err(e);
                 }
             }
         }
     }
 
     /// Attaches `r` unless a live daemon serves it already, as `pando status` finds it. An
-    /// attach that finds the device's daemon still alive, as for a while after it was killed,
-    /// tries again.
+    /// attach that finds the device held by a daemon, as for a while after it was killed, or
+    /// while one publishes after a stop, tries again for [`ATTACH_WAIT`].
     async fn ensure_attached(&self, r: &Record) -> Result<()> {
-        let mut tries = 0;
+        let until = tokio::time::Instant::now() + ATTACH_WAIT;
+        let mut said = String::new();
         loop {
             if self.serving(r).await {
                 return Ok(());
             }
-            match self.attach(r).await {
-                Err(e) if Failure::of(&e) == Failure::InUse && tries < ATTACH_TRIES => {
-                    tries += 1;
+            match self.attach(r, &mut said).await {
+                Err(e) if Failure::of(&e) == Failure::InUse && tokio::time::Instant::now() < until => {
                     tokio::time::sleep(WATCH_EVERY).await;
                 }
                 other => return other,
@@ -910,7 +1005,9 @@ impl<H: Host> Plugin<H> {
     }
 
     /// The watch of `r`, which attaches it again whenever its `pando serve` no longer serves
-    /// it, as after that daemon restarted.
+    /// it, as after that daemon restarted. Attaches that fail in a row wait twice as long each
+    /// time, up to [`WATCH_BACKOFF`]; the watch tells the first failure, a failure unlike the
+    /// last, and the count each time it doubles.
     fn watch(&self, r: &Record) -> Live {
         let busy = Arc::new(AsyncMutex::new(()));
         let watch = {
@@ -918,25 +1015,29 @@ impl<H: Host> Plugin<H> {
             let r = r.clone();
             let busy = Arc::clone(&busy);
             tokio::spawn(async move {
-                let mut said = String::new();
+                let (mut said, mut wait, mut failed) = (String::new(), WATCH_EVERY, 0u32);
                 loop {
-                    tokio::time::sleep(WATCH_EVERY).await;
+                    tokio::time::sleep(wait).await;
                     let Some(me) = me.upgrade() else { return };
                     let _busy = busy.lock().await;
                     if me.serving(&r).await {
-                        said.clear();
+                        (said, wait, failed) = (String::new(), WATCH_EVERY, 0);
                         continue;
                     }
-                    match me.attach(&r).await {
+                    let before = said.clone();
+                    match me.attach(&r, &mut said).await {
                         Ok(()) => {
                             eprintln!("volume {}: attached again", r.name);
-                            said.clear();
+                            (wait, failed) = (WATCH_EVERY, 0);
                         }
                         Err(e) => {
-                            let now = format!("volume {}: attach again: {e:#}", r.name);
-                            if now != said {
-                                eprintln!("{now}");
-                                said = now;
+                            failed += 1;
+                            wait = (wait * 2).min(WATCH_BACKOFF);
+                            if said != before || failed.is_power_of_two() {
+                                eprintln!(
+                                    "volume {}: attach again failed {failed} times in a row, next in {wait:?}: {e:#}",
+                                    r.name
+                                );
                             }
                         }
                     }
@@ -1455,6 +1556,9 @@ mod tests {
         store_down: bool,
         /// The commands that fail, by name.
         fails: BTreeSet<String>,
+        /// The next attaches that find the device held, as by a daemon that publishes after a
+        /// stop or one that is starting it.
+        held: u32,
     }
 
     impl Answers for VecDeque<Answered> {
@@ -1535,6 +1639,16 @@ mod tests {
                 }
                 "delete" => {
                     st.branches.remove(&a[1]);
+                }
+                "attach" if st.held > 0 => {
+                    st.held -= 1;
+                    let why = format!("{} is stopped but not free yet", a[5]);
+                    let e = json!({"event": "error", "message": why}).to_string();
+                    return Ok(VecDeque::from([
+                        Answered::Err(format!("Error: {why}")),
+                        Answered::Out(e),
+                        Answered::Exit(Failure::InUse.code()),
+                    ]));
                 }
                 "attach" => {
                     st.served.insert(a[5].clone());
@@ -2206,6 +2320,94 @@ mod tests {
         );
         let r = record(&p, "v").unwrap();
         assert!(!r.attached && r.mounts.is_empty(), "{r:?}");
+    }
+
+    /// A plugin started on `dir` with volume `v` left attached and unmounted by the last one, as
+    /// a stop of `pando serve` while it attached `v` leaves it, whose next `held` attaches find
+    /// its device held.
+    async fn left_attached(dir: &Path, held: u32) -> Arc<Plugin<Fake>> {
+        let first = start(dir, Fake::default());
+        new_volume(&first, "v").await;
+        first
+            .change(&first.volume("v").unwrap(), |r| {
+                r.device = Some(4099);
+                r.attached = true;
+            })
+            .await
+            .unwrap();
+        let host = Fake::default();
+        *host.state() = first.host.state().clone();
+        host.state().held = held;
+        drop(first);
+        start(dir, host)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recovery_that_keeps_failing_backs_off_and_frees_the_volume_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = left_attached(dir.path(), u32::MAX).await;
+
+        tokio::time::sleep(ATTACH_WAIT + WATCH_EVERY).await;
+        let first = p.host.times("attach");
+        assert!(
+            (25..=32).contains(&first),
+            "it tries every {WATCH_EVERY:?} for {ATTACH_WAIT:?}: {first}"
+        );
+        tokio::time::sleep(RECOVER_RETRY.saturating_sub(WATCH_EVERY * 2)).await;
+        assert_eq!(p.host.times("attach"), first, "then it waits {RECOVER_RETRY:?}");
+        let v = p.volume("v").unwrap();
+        drop(
+            tokio::time::timeout(Duration::from_millis(10), Arc::clone(&v.ops).lock_owned())
+                .await
+                .expect("the volume is free while the recovery waits"),
+        );
+        p.host.state().held = 0;
+        tokio::time::sleep(WATCH_EVERY * 2).await;
+        settle(&p).await;
+        assert!(!record(&p, "v").unwrap().attached, "a later try publishes it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_recovery_that_waits_to_try_again_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = left_attached(dir.path(), u32::MAX).await;
+        tokio::time::sleep(ATTACH_WAIT + WATCH_EVERY * 2).await;
+        let began = tokio::time::Instant::now();
+
+        assert_eq!(p.wind_down(began + RELEASE_STOP_WAIT).await, 0);
+
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        assert!(
+            record(&p, "v").unwrap().attached,
+            "the record lets the next start finish it"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_gives_a_release_that_does_not_finish_its_own_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, _) = idle(dir.path()).await;
+        let held = p.host.detach.write().await;
+        let began = tokio::time::Instant::now();
+
+        let left = p.wind_down(began + RELEASE_STOP_WAIT).await;
+
+        assert_eq!(left, 1);
+        assert!(p.host.ran("detach"), "the stop released the idle volume");
+        assert!(began.elapsed() >= RELEASE_STOP_WAIT, "{:?}", began.elapsed());
+        assert!(
+            began.elapsed() < RELEASE_STOP_WAIT + Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+        assert!(
+            record(&p, "v").unwrap().attached,
+            "the record lets the next start finish it"
+        );
+        drop(held);
+        let began = tokio::time::Instant::now();
+        assert_eq!(p.wind_down(began + RELEASE_STOP_WAIT).await, 0);
+        assert_eq!(began.elapsed(), Duration::ZERO, "nothing under way: no wait");
     }
 
     #[test]

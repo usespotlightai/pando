@@ -4,15 +4,20 @@
 # `attach --json` prints its "attached" line once the device serves, `status --json` reports
 # the branch, a second attach of the live device and a detach of a mounted device exit with 3
 # (in use) and an "error" line, and a detach prints "detached" while the attach prints
-# "published" and exits 0. ublk id 80.
+# "published" and exits 0. A device added but never started, as a `pando serve` stopped while it
+# attaches leaves one, is in use while a process holds it or while it is younger than 30 s; then
+# `attach --recover=auto` deletes it and attaches the branch afresh. ublk id 80.
 TEST=cli
 # shellcheck source=SCRIPTDIR/lib.sh
 source "$(dirname "$0")/lib.sh"
 W=/data/$TEST
 A=/dev/ublkb80
 MNT=$W/mnt
+HERE=$(dirname "$0")
 pid=
+holder=
 stopall() {
+	[[ -n $holder ]] && kill "$holder" 2>/dev/null
 	mountpoint -q "$MNT" && umount -l "$MNT"
 	timeout 60 "$PANDO" detach --device "$A" --force >/dev/null 2>&1
 	[[ -n $pid ]] && {
@@ -127,6 +132,64 @@ else
 	check "attach publishes and exits 0" "still running"
 fi
 pid=
+
+# recover_auto <name>: runs `attach --recover=auto` of branch c on $A into $W/<name>.json and
+# .log, and sets rc to its exit status once it exits, or to 0 once the device serves.
+recover_auto() {
+	"$PANDO" --json --remote "s3://$TEST-$RUN" --cache "$W/c" attach c --device "$A" --state "$W/state" \
+		--record false --recover=auto >"$W/$1.json" 2>"$W/$1.log" &
+	pid=$!
+	rc=
+	for _ in $(seq 1200); do
+		if has "$W/$1.json" '"event":"attached"'; then
+			rc=0
+			return
+		fi
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid"
+			rc=$?
+			pid=
+			return
+		fi
+		sleep 0.05
+	done
+	rc=timeout
+}
+
+C=/dev/ublkc${A#/dev/ublkb}
+if cc -O2 -o "$W/ublk-add" "$HERE/ublk-add.c" 2>"$W/cc.log" && "$W/ublk-add" "${A#/dev/ublkb}" 2>>"$W/cc.log"; then
+	recover_auto young
+	expect "a device added moments ago is in use" 3 "$W/young.json" '"kind":"in-use"' 'has not started'
+	touch -m -d '-1 min' "$C"
+	sleep 600 9<>"$C" &
+	holder=$!
+	sleep 0.5
+	recover_auto held
+	expect "a device a process holds is in use" 3 "$W/held.json" '"kind":"in-use"' 'a process holds'
+	kill "$holder"
+	wait "$holder" 2>/dev/null
+	holder=
+	recover_auto stale
+	if [[ $rc = 0 ]] && usable "$A"; then
+		expect "a device no daemon started is deleted and the branch attached afresh" 0 "$W/stale.json" \
+			'"event":"attached"' '"recovered":false'
+		if grep -q "deleted it to attach afresh" "$W/stale.log"; then
+			check "the attach says it deleted the device" ok
+		else
+			check "the attach says it deleted the device" "$(tail -2 "$W/stale.log" | tr '\n' ' ' || true)"
+		fi
+		"$PANDO" --json detach --device "$A" >"$W/detach2.json" 2>>"$W/err.log"
+		rc=$?
+		expect "the fresh attach detaches" 0 "$W/detach2.json" '"event":"detached"'
+		exited "$pid" 300 && wait "$pid"
+		pid=
+	else
+		check "a device no daemon started is deleted and the branch attached afresh" \
+			"exit $rc: $(tail -2 "$W/stale.log" | tr '\n' ' ' || true)"
+	fi
+else
+	check "add a device and leave it unstarted" "$(tr '\n' ' ' <"$W/cc.log")"
+fi
 
 if [[ $fails != 0 ]]; then
 	for f in "$W"/*.json "$W"/*.log; do [[ -f $f ]] && cp "$f" "$R/$TEST.$(basename "$f")"; done

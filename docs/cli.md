@@ -26,7 +26,7 @@ drained prints `drained` instead:
 | 0 | | Done. |
 | 1 | `failed` | Anything below does not cover. |
 | 2 | | The arguments do not parse. |
-| 3 | `in-use` | Another process holds the device, mount or cache: a mounted device at `detach`, a live daemon at `attach --recover`, a cache another `pando` has open. Nothing changed. |
+| 3 | `in-use` | Another process holds the device, mount or cache: a mounted device at `detach`, a live daemon at `attach --recover`, a daemon that still holds a stopped device at `attach --recover=auto`, a cache another `pando` has open. Nothing changed. |
 | 4 | `store-unreachable` | The store did not answer, or kept failing in a way a retry may fix, after the retries of the store client (about three minutes). |
 | 5 | `fenced` | Another writer took the branch; this writer stopped. |
 | 6 | `unsupported` | This host lacks what the command needs, such as ublk, or its user recovery, for `attach --device`. `attach` checks this before it touches the store. |

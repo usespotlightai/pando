@@ -18,6 +18,14 @@
 //! serves it again, and the kernel sends that daemon the requests the last one left unanswered.
 //! Without the store a FUSE mount ends with its daemon, and the next `attach` of the branch on
 //! this host publishes the writes it left.
+//!
+//! A ublk device that no daemon serves and that holds no I/O, added but never started or
+//! stopped but never deleted, as a daemon stopped mid-start or a detach cut off after its stop
+//! leaves it, has nothing to take over. `attach --recover=auto` deletes it, once it is at least 30 s
+//! old and no process holds its character device, and adds a new one: such a
+//! device never served a request, or its daemon took every request before the stop, so the
+//! writes are in the branch's state, never in the device. A device whose daemon died with I/O
+//! held (quiesced) is only ever taken over.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -79,10 +87,12 @@ enum Served {
 pub(crate) enum Recover {
     /// Add a new device or mount.
     Never,
-    /// Take over the device or mount; fail if there is none or the device's daemon lives.
+    /// Take over the device or mount; fail if there is none, the device serves no I/O, or its
+    /// daemon lives.
     Always,
     /// Take over the device or mount if it is there, as after a crash or a drain; add a new one
-    /// if it is not, as after a reboot. Fail if the device's daemon lives.
+    /// if it is not, as after a reboot, or in place of a device that serves no I/O and that no
+    /// daemon holds, as one stopped mid-start leaves. Fail if the device's daemon lives.
     Auto,
 }
 
@@ -378,7 +388,7 @@ mod linux {
         if a.images.is_some() && a.dm.is_none() {
             bail!("--images needs --dm");
         }
-        let recover = takes_over(&a, id, &device).await?;
+        let recover = takes_over(&a, id, &device, out).await?;
         clear_publish_error(id)?;
         let t0 = Instant::now();
         let switch: Arc<dyn DeviceSwitch> = Arc::new(DmSwitch::new());
@@ -915,23 +925,88 @@ mod linux {
         }
     }
 
+    /// The kernel's ublk devices, as an attach finds them and frees a stale one; a fake in
+    /// tests.
+    trait Devices: Sync {
+        /// What serves device `id`.
+        fn daemon(&self, id: u32) -> impl Future<Output = std::io::Result<Daemon>> + Send;
+        /// Deletes stopped device `id` once no daemon holds it; see [`pando_linux::remove_stale`].
+        fn remove_stale(&self, id: u32) -> impl Future<Output = std::io::Result<()>> + Send;
+    }
+
+    /// The devices of this host's kernel.
+    struct Kernel;
+
+    impl Devices for Kernel {
+        fn daemon(&self, id: u32) -> impl Future<Output = std::io::Result<Daemon>> + Send {
+            pando_linux::daemon(id)
+        }
+
+        fn remove_stale(&self, id: u32) -> impl Future<Output = std::io::Result<()>> + Send {
+            pando_linux::remove_stale(id)
+        }
+    }
+
     /// Whether this attach takes over ublk device `device`, number `id`, of a daemon that
     /// died; it fails while a daemon still serves the device.
-    async fn takes_over(a: &AttachArgs, id: u32, device: &Path) -> Result<bool> {
-        let recover = match a.recover {
-            Recover::Never => false,
-            Recover::Always => true,
-            Recover::Auto => {
-                pando_linux::daemon(id)
-                    .await
-                    .with_context(|| format!("state of {}", device.display()))?
-                    != Daemon::NoDevice
-            }
-        };
-        if recover {
-            dead_daemon(id, device).await?;
+    async fn takes_over(a: &AttachArgs, id: u32, device: &Path, out: &Out) -> Result<bool> {
+        takes_over_on(&Kernel, a.recover, id, device, out).await
+    }
+
+    /// Whether an attach with `recover` takes over device `device`, number `id`, of `devs`. A
+    /// stopped device, which no daemon serves and which holds no I/O, has nothing to take over:
+    /// `auto` deletes it once no daemon holds it and attaches afresh, as when its daemon was
+    /// stopped while it started the device; a daemon that holds it fails with [`InUse`].
+    async fn takes_over_on(
+        devs: &impl Devices,
+        recover: Recover,
+        id: u32,
+        device: &Path,
+        out: &Out,
+    ) -> Result<bool> {
+        if recover == Recover::Never {
+            return Ok(false);
         }
-        Ok(recover)
+        let state = devs
+            .daemon(id)
+            .await
+            .with_context(|| format!("state of {}", device.display()))?;
+        match (state, recover) {
+            (Daemon::NoDevice, Recover::Auto) => return Ok(false),
+            (Daemon::Stopped, Recover::Auto) => {
+                free_stale(devs, id, device, out).await?;
+                return Ok(false);
+            }
+            (Daemon::Stopped, _) => bail!(
+                "{} serves no I/O, so there is nothing to take over: it was added but not started, \
+                 or stopped but not deleted; `attach --recover=auto` deletes it and attaches afresh",
+                device.display()
+            ),
+            _ => {}
+        }
+        dead_daemon(devs, id, device).await?;
+        Ok(true)
+    }
+
+    /// Deletes stopped device `device`, number `id`, of `devs`, for a new attach; [`InUse`]
+    /// while a daemon may still hold it.
+    async fn free_stale(devs: &impl Devices, id: u32, device: &Path, out: &Out) -> Result<()> {
+        match devs.remove_stale(id).await {
+            Ok(()) => {
+                out.err(format!(
+                    "{}: no daemon served or held it since it was added or stopped, so it held no write; \
+                     deleted it to attach afresh",
+                    device.display()
+                ));
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::ResourceBusy => Err(InUse(format!(
+                "{} is stopped but not free yet: {e}; attach again once it lets go",
+                device.display()
+            ))
+            .into()),
+            Err(e) => Err(e).with_context(|| format!("delete stopped {}", device.display())),
+        }
     }
 
     /// How `a` asks for the branch to be served. `store` names the store, so chunks learned
@@ -1491,22 +1566,29 @@ mod linux {
         }
     }
 
-    /// Waits until the kernel holds the I/O of device `id` for a new daemon. A live daemon
-    /// still writes the branch, so recovery must not take it over.
-    async fn dead_daemon(id: u32, device: &Path) -> Result<()> {
+    /// Waits until the kernel holds the I/O of device `id` of `devs` for a new daemon. A live
+    /// daemon still writes the branch, so recovery must not take it over.
+    async fn dead_daemon(devs: &impl Devices, id: u32, device: &Path) -> Result<()> {
+        let mut last = Daemon::Alive;
         for _ in 0..100 {
-            if pando_linux::daemon_dead(id)
+            last = devs
+                .daemon(id)
                 .await
-                .with_context(|| format!("state of {}", device.display()))?
-            {
+                .with_context(|| format!("state of {}", device.display()))?;
+            if last == Daemon::Dead {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Err(InUse(format!(
-            "the daemon of {} is alive; recover only a device whose daemon died",
-            device.display()
-        ))
+        let d = device.display();
+        Err(InUse(match last {
+            Daemon::NoDevice => format!("there is no {d} to take over"),
+            Daemon::Stopped => format!("{d} stopped while this attach waited to take it over; attach again"),
+            Daemon::Alive | Daemon::Dead => format!(
+                "the daemon of {d} is alive; recover only a device whose daemon died. `pando status \
+                 --device {d}` asks it how it stands, and `pando detach --device {d}` stops it"
+            ),
+        })
         .into())
     }
 
@@ -2086,6 +2168,128 @@ mod linux {
                 "the daemon of /dev/ublkb7 did not publish its branch: publish main: refused"
             );
             published(dir.path(), 7, dev).unwrap();
+        }
+
+        /// Devices whose one device is in state `state`, and whose stale device delete fails as
+        /// `busy` says.
+        struct FakeDevices {
+            state: std::sync::Mutex<Daemon>,
+            busy: bool,
+            removed: std::sync::atomic::AtomicBool,
+        }
+
+        impl FakeDevices {
+            fn new(state: Daemon, busy: bool) -> FakeDevices {
+                FakeDevices {
+                    state: std::sync::Mutex::new(state),
+                    busy,
+                    removed: std::sync::atomic::AtomicBool::new(false),
+                }
+            }
+
+            fn removed(&self) -> bool {
+                self.removed.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        impl Devices for FakeDevices {
+            fn daemon(&self, _: u32) -> impl Future<Output = std::io::Result<Daemon>> + Send {
+                std::future::ready(Ok(*self.state.lock().unwrap()))
+            }
+
+            fn remove_stale(&self, _: u32) -> impl Future<Output = std::io::Result<()>> + Send {
+                if self.busy {
+                    return std::future::ready(Err(std::io::Error::new(
+                        ErrorKind::ResourceBusy,
+                        "a process holds /dev/ublkc7",
+                    )));
+                }
+                self.removed.store(true, std::sync::atomic::Ordering::SeqCst);
+                *self.state.lock().unwrap() = Daemon::NoDevice;
+                std::future::ready(Ok(()))
+            }
+        }
+
+        const DEV: &str = "/dev/ublkb7";
+
+        async fn takes(devs: &FakeDevices, recover: Recover) -> (Result<bool>, Vec<String>) {
+            let (out, mut lines) = Out::captured();
+            let r = takes_over_on(devs, recover, 7, Path::new(DEV), &out).await;
+            drop(out);
+            let mut said = Vec::new();
+            while let Some((_, l)) = lines.recv().await {
+                said.push(l);
+            }
+            (r, said)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_stopped_device_no_daemon_holds_is_deleted_and_attached_afresh() {
+            let devs = FakeDevices::new(Daemon::Stopped, false);
+            let began = tokio::time::Instant::now();
+
+            let (r, said) = takes(&devs, Recover::Auto).await;
+
+            assert!(!r.unwrap(), "a fresh attach, not a recovery");
+            assert!(devs.removed());
+            assert_eq!(began.elapsed(), Duration::ZERO, "it does not wait for a daemon");
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(
+                said[0].starts_with("/dev/ublkb7: no daemon served or held it"),
+                "{said:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_stopped_device_a_daemon_holds_is_left_and_tried_again() {
+            let devs = FakeDevices::new(Daemon::Stopped, true);
+
+            let (r, _) = takes(&devs, Recover::Auto).await;
+
+            let e = r.unwrap_err();
+            assert!(e.downcast_ref::<InUse>().is_some(), "{e:#}");
+            assert!(format!("{e:#}").contains("a process holds /dev/ublkc7"), "{e:#}");
+            assert!(!devs.removed());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_device_a_live_daemon_serves_is_never_deleted() {
+            let devs = FakeDevices::new(Daemon::Alive, false);
+
+            let (r, _) = takes(&devs, Recover::Auto).await;
+
+            let e = r.unwrap_err();
+            assert!(e.downcast_ref::<InUse>().is_some(), "{e:#}");
+            assert!(
+                format!("{e:#}").contains("pando detach --device /dev/ublkb7"),
+                "{e:#}"
+            );
+            assert!(!devs.removed());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_device_of_a_dead_daemon_is_taken_over_not_deleted() {
+            let devs = FakeDevices::new(Daemon::Dead, false);
+
+            assert!(takes(&devs, Recover::Auto).await.0.unwrap());
+            assert!(takes(&devs, Recover::Always).await.0.unwrap());
+            assert!(!devs.removed());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn only_auto_deletes_a_stopped_device() {
+            let devs = FakeDevices::new(Daemon::Stopped, false);
+
+            assert!(!takes(&devs, Recover::Never).await.0.unwrap());
+            let e = takes(&devs, Recover::Always).await.0.unwrap_err();
+            assert!(format!("{e:#}").contains("nothing to take over"), "{e:#}");
+            assert!(!devs.removed());
+            assert!(
+                !takes(&FakeDevices::new(Daemon::NoDevice, false), Recover::Auto)
+                    .await
+                    .0
+                    .unwrap()
+            );
         }
     }
 }
