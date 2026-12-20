@@ -36,7 +36,7 @@ Each action names the code it models:
 | `UploadStart`, `UploadPut`, `UploadFail` | `Inner::uploader`, `Inner::upload`, `Inner::log_pos`; `UploadFail` is a ref update that failed transiently |
 | `TrimOwn`, `TrimListOlder`, `TrimDeleteOlder` | `Inner::trim_log` |
 | `CloseStop`, `ClosePut` | `Inner::close_log` |
-| `CloseStopUploading` | `Inner::upload` of `Volume::checkpoint_closing`, a detach's |
+| `CloseStopUploading` | `Inner::close_in_pass`, in a pass of `Volume::checkpoint_closing` |
 | `Ack` | `Inner::wait_logged`, the return of a strict flush |
 | `Stop`, `Lose` | a crash, kill or detach; a host lost with its disk |
 | `AdvanceRead`, `AdvanceScan`, `AdvanceSeal`, `AdvancePut`, `AdvanceStop` | `branch::advance`, `log::seal` |

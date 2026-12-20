@@ -68,8 +68,9 @@ log it read by creating a seal record at its first free number, so a writer that
 fails its next append and stops. Once the new writer publishes, it deletes what earlier writers
 left in the log except those seals. A record that would leave a gap is not applied, nor anything
 after it: an open always sees a prefix of the flushes. A detach marks the ref's log as closed, in
-the ref update of its last upload, and the next open then reads no records. An open that resumes this host's own state reads and seals
-nothing: a lock on that state means the process that wrote it has stopped. When that state is
+the ref update of its last upload, or in one of its own when no upload was needed, and the next
+open then reads no records. An open that resumes this host's own state reads and seals nothing:
+a lock on that state means the process that wrote it has stopped. When that state is
 ahead of the ref, the new writer logs no flush until an upload has published it, since an open
 elsewhere would apply the records to the ref's root, without the flushes the writer resumed.
 Each ref has a branch id, drawn at random when the ref is created, and a branch made later
