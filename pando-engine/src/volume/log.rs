@@ -373,14 +373,20 @@ impl Inner {
         }
     }
 
-    /// The log position of a root that holds flushes up to `seq`.
+    /// The log position of a root that holds flushes up to `seq`. It is closed once the log
+    /// stopped, when the root holds the last commit before the stop and every record this
+    /// writer numbered: a flush that commits after the caller read the last commit but before
+    /// the log stopped may still be shipped, and a closed position must not leave its record
+    /// out, or the next open would not read it.
     pub(super) fn log_pos(&self, seq: u64) -> LogPos {
         let q = self.log.queue.lock();
+        let stopped =
+            *self.log.stopped.borrow() && seq >= q.stopped_at && q.records.last().is_none_or(|&to| to <= seq);
         LogPos {
             generation: self.generation,
             flush: seq,
             next: q.records.partition_point(|to| *to <= seq) as u64,
-            closed: self.log.mode == LogMode::Off || (*self.log.stopped.borrow() && seq >= q.stopped_at),
+            closed: self.log.mode == LogMode::Off || stopped,
         }
     }
 
@@ -1041,6 +1047,50 @@ mod tests {
         );
         assert!(log_keys(&store).is_empty(), "{:?}", log_keys(&store));
 
+        let b = open(&ports, "/b", LogMode::Strict).await;
+        assert_eq!(read(&b, data(2).len()).await, data(2));
+        b.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_position_leaves_out_no_record() {
+        let (ports, store, _) = sim::ports(20);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let a = open(&ports, "/a", LogMode::Strict).await;
+        block_uploads(&store);
+        a.write_at(&data(1), 1000).await.unwrap();
+        a.flush().await.unwrap();
+        assert!(!log_keys(&store).is_empty(), "flush 1 is in the log");
+        // The log stops as if the last commit were 0: flush 1 committed after the caller read
+        // it, and was shipped before the stop.
+        a.inner.stop_log(0);
+        assert!(
+            !a.inner.log_pos(0).closed,
+            "a root without flush 1 leaves the log open"
+        );
+        assert!(a.inner.log_pos(1).closed);
+        a.kill().await;
+        store.clear_faults();
+        let b = open(&ports, "/b", LogMode::Strict).await;
+        assert_eq!(read(&b, data(1).len()).await, data(1));
+        b.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_strict_flush_during_a_detach_checkpoint_survives_a_reopen() {
+        let (ports, store, _) = sim::ports(21);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let a = open(&ports, "/a", LogMode::Strict).await;
+        store.set_latency(Duration::from_millis(100));
+        a.write_at(&data(1), 1000).await.unwrap();
+        let (closing, ()) = tokio::join!(a.checkpoint_closing(), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            a.write_at(&data(2), 1000).await.unwrap();
+            a.flush().await.unwrap();
+        });
+        closing.unwrap();
+        a.close_log().await.unwrap();
+        a.close().await;
         let b = open(&ports, "/b", LogMode::Strict).await;
         assert_eq!(read(&b, data(2).len()).await, data(2));
         b.close().await;

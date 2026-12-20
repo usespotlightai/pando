@@ -357,6 +357,11 @@ ShipAbandon(h) ==
                            !.shipN = 0, !.shipFrom = 0, !.shipTo = 0]]
     /\ UNCHANGED <<deleted, ref, store, disk, nextId, opens, advances, acked, histories>>
 
+\* Inner::log_pos: a position of a root holding the flushes up to s is closed
+\* once the log stopped, if the root holds the last flush before the stop and
+\* every record the writer numbered.
+Closes(p, s) == p.stopped /\ s >= p.closeSeq /\ Covering(p, s) = Len(p.records)
+
 \* The uploader packs the current root and records it as publishing.
 UploadStart(h) ==
     LET p == proc[h]
@@ -370,11 +375,12 @@ UploadStart(h) ==
 \* The conditional PUT of the ref with the packed root and the log position
 \* (Inner::log_pos). Once the log stopped, the uploader waits for the record in
 \* flight, and the position is closed when the upload holds the last flush
-\* before the stop; a closed position ends the close, as ClosePut does.
+\* before the stop and covers every record; a closed position ends the close,
+\* as ClosePut does.
 UploadPut(h) ==
     LET p == proc[h]
         root == H(p, p.upSeq)
-        pos == Pos(p.gen, p.upSeq, Covering(p, p.upSeq), p.stopped /\ p.upSeq >= p.closeSeq)
+        pos == Pos(p.gen, p.upSeq, Covering(p, p.upSeq), Closes(p, p.upSeq))
     IN /\ Running(h)
        /\ p.upping
        /\ p.stopped => ~p.shipping
@@ -448,7 +454,7 @@ CloseStopUploading(h) ==
 
 ClosePut(h) ==
     LET p == proc[h]
-        pos == Pos(p.gen, p.closeSeq, Covering(p, p.closeSeq), TRUE)
+        pos == Pos(p.gen, p.closeSeq, Covering(p, p.closeSeq), Closes(p, p.closeSeq))
     IN /\ Running(h)
        /\ p.closing /\ ~p.shipping
        /\ p.uploaded >= p.closeSeq
