@@ -415,7 +415,6 @@ mod linux {
             bail!("--images needs --dm");
         }
         let recover = takes_over(&a, id, &device, out).await?;
-        clear_publish_error(id)?;
         let t0 = Instant::now();
         let switch: Arc<dyn DeviceSwitch> = Arc::new(DmSwitch::new());
         let opts = options(&a, &store, recover);
@@ -432,9 +431,13 @@ mod linux {
                 if let Err(fe) = finish(att, &a.name, out).await {
                     out.err(format!("{fe:#}"));
                 }
+                if !recover && e.kind() == ErrorKind::AlreadyExists {
+                    return Err(taken(&device).into());
+                }
                 return Err(e).with_context(|| format!("start {}", device.display()));
             }
         };
+        clear_publish_error(id, out);
         if let Err(e) = node_for(&Kernel, &device, recover).await {
             if let Err(ae) = fe.abort().await {
                 out.err(format!("stop {}: {ae}", device.display()));
@@ -854,13 +857,13 @@ mod linux {
         dir.join(format!("ublk{id}.publish-error"))
     }
 
-    /// Removes the publish error an earlier daemon of device `id` left.
-    fn clear_publish_error(id: u32) -> Result<()> {
+    /// Removes the publish error an earlier daemon of device `id` left, once this daemon
+    /// started the device, so that a device another process added keeps its daemon's.
+    fn clear_publish_error(id: u32, out: &Out) {
         let p = publish_error(Path::new(CONTROL_DIR), id);
         match std::fs::remove_file(&p) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("remove {}", p.display())),
+            Err(e) if e.kind() != ErrorKind::NotFound => out.err(format!("remove {}: {e}", p.display())),
+            _ => {}
         }
     }
 
@@ -1014,7 +1017,9 @@ mod linux {
     /// Whether an attach with `recover` takes over device `device`, number `id`, of `devs`. A
     /// stopped device, which no daemon serves and which holds no I/O, has nothing to take over:
     /// `auto` deletes it once no daemon holds it and attaches afresh, as when its daemon was
-    /// stopped while it started the device; a daemon that holds it fails with [`InUse`].
+    /// stopped while it started the device; a daemon that holds it fails with [`InUse`]. A new
+    /// attach (`never`) of a device that is there fails with [`InUse`] before it opens the
+    /// branch: another process added it.
     async fn takes_over_on(
         devs: &impl Devices,
         recover: Recover,
@@ -1022,15 +1027,13 @@ mod linux {
         device: &Path,
         out: &Out,
     ) -> Result<bool> {
-        if recover == Recover::Never {
-            return Ok(false);
-        }
         let state = devs
             .daemon(id)
             .await
             .with_context(|| format!("state of {}", device.display()))?;
         match (state, recover) {
-            (Daemon::NoDevice, Recover::Auto) => return Ok(false),
+            (Daemon::NoDevice, Recover::Never | Recover::Auto) => return Ok(false),
+            (_, Recover::Never) => return Err(taken(device).into()),
             (Daemon::Stopped, Recover::Auto) => {
                 free_stale(devs, id, device, out).await?;
                 return Ok(false);
@@ -1044,6 +1047,15 @@ mod linux {
         }
         dead_daemon(devs, id, device).await?;
         Ok(true)
+    }
+
+    /// The failure of an attach that adds `device` while it is there already: another process
+    /// added it, so it is no device of this attach's to take over or delete.
+    fn taken(device: &Path) -> InUse {
+        InUse(format!(
+            "{} is there already: another process added it; attach on a free device",
+            device.display()
+        ))
     }
 
     /// Deletes stopped device `device`, number `id`, of `devs`, for a new attach; [`InUse`]
@@ -2432,7 +2444,6 @@ mod linux {
         async fn only_auto_deletes_a_stopped_device() {
             let devs = FakeDevices::new(Daemon::Stopped, false);
 
-            assert!(!takes(&devs, Recover::Never).await.0.unwrap());
             let e = takes(&devs, Recover::Always).await.0.unwrap_err();
             assert!(format!("{e:#}").contains("nothing to take over"), "{e:#}");
             assert!(!devs.removed());
@@ -2442,6 +2453,24 @@ mod linux {
                     .0
                     .unwrap()
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_new_attach_of_a_device_that_is_there_is_in_use_and_leaves_it() {
+            for state in [Daemon::Alive, Daemon::Dead, Daemon::Stopped] {
+                let devs = FakeDevices::new(state, false);
+
+                let e = takes(&devs, Recover::Never).await.0.unwrap_err();
+
+                assert!(e.downcast_ref::<InUse>().is_some(), "{state:?}: {e:#}");
+                assert!(
+                    format!("{e:#}").contains("/dev/ublkb7 is there already: another process added it"),
+                    "{e:#}"
+                );
+                assert!(!devs.removed(), "{state:?}");
+            }
+            let devs = FakeDevices::new(Daemon::NoDevice, false);
+            assert!(!takes(&devs, Recover::Never).await.0.unwrap());
         }
 
         #[tokio::test]

@@ -2,8 +2,8 @@
 # The contract docs/cli.md gives Spotlight, on a real device: `check-host --json` finds ublk,
 # `refs --json BRANCH` reports that one ref, or nothing for a branch the store lacks,
 # `attach --json` prints its "attached" line once the device serves, `status --json` reports
-# the branch, a second attach of the live device and a detach of a mounted device exit with 3
-# (in use) and an "error" line, and a detach prints "detached" while the attach prints
+# the branch, a takeover or a new attach of the live device and a detach of a mounted device
+# exit with 3 (in use) and an "error" line, and a detach prints "detached" while the attach prints
 # "published" and exits 0. A device added but never started, as a `pando serve` stopped while it
 # attaches leaves one, is in use while a process holds it or while it is younger than 30 s; then
 # `attach --recover=auto` deletes it and attaches the branch afresh. A detach whose device node
@@ -118,6 +118,10 @@ fi
 pando "$W/c2" --json attach c --device "$A" --state "$W/state2" --recover >"$W/again.json" 2>>"$W/err.log"
 rc=$?
 expect "a takeover of a live daemon is in use" 3 "$W/again.json" '"event":"error"' '"kind":"in-use"'
+pando "$W/c3" --json attach c --device "$A" --state "$W/state3" >"$W/taken.json" 2>>"$W/err.log"
+rc=$?
+expect "a new attach of a device that is there is in use" 3 "$W/taken.json" '"event":"error"' \
+	'"kind":"in-use"' "$A is there already"
 
 mkfs.ext4 -q "$A" && mount "$A" "$MNT" && head -c $((4 << 20)) /dev/urandom >"$MNT/f" && sync
 "$PANDO" --json status --device "$A" >"$W/status.json" 2>>"$W/err.log"
