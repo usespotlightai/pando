@@ -254,18 +254,28 @@ pub async fn list_branches(ports: &Ports) -> Result<Vec<(String, Ref)>> {
     let remote = Remote::new(Arc::clone(&ports.store));
     let mut out = Vec::new();
     for name in remote.list_refs().await? {
-        let read = remote.get_ref(&name).await.map_err(|e| {
-            if let Error::Format(f) = e {
-                Error::Corrupt(format!("ref {name}: {f}"))
-            } else {
-                e
-            }
-        })?;
-        if let Some((r, _)) = read {
+        if let Some(r) = read_ref(&remote, &name).await? {
             out.push((name, r));
         }
     }
     Ok(out)
+}
+
+/// The ref of branch `name`, or `None` when the store has no such branch: one read, whatever
+/// the number of branches. A store that fails is an error, never an absent branch.
+pub async fn get(ports: &Ports, name: &str) -> Result<Option<Ref>> {
+    read_ref(&Remote::new(Arc::clone(&ports.store)), name).await
+}
+
+async fn read_ref(remote: &Remote, name: &str) -> Result<Option<Ref>> {
+    let read = remote.get_ref(name).await.map_err(|e| {
+        if let Error::Format(f) = e {
+            Error::Corrupt(format!("ref {name}: {f}"))
+        } else {
+            e
+        }
+    })?;
+    Ok(read.map(|(r, _)| r))
 }
 
 fn no_branch(name: &str) -> Error {
@@ -547,6 +557,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(listed.unwrap(), [("kept".to_owned(), kept)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_reads_the_one_ref_it_names() {
+        let (ports, store, _) = sim::ports(11);
+        Volume::create(&ports, "kept", 1 << 20).await.unwrap();
+        Volume::create(&ports, "other", 1 << 20).await.unwrap();
+        let (kept, _) = Remote::new(Arc::clone(&ports.store))
+            .get_ref("kept")
+            .await
+            .unwrap()
+            .unwrap();
+        store.refuse(sim::StoreOp::List);
+        assert_eq!(
+            get(&ports, "kept").await.unwrap(),
+            Some(kept),
+            "no listing needed"
+        );
+        assert_eq!(get(&ports, "gone").await.unwrap(), None);
+        store.accept();
+        store.refuse(sim::StoreOp::Get);
+        let e = get(&ports, "gone").await.unwrap_err();
+        assert!(
+            matches!(e, Error::Store(_)),
+            "a failed read is not an absent branch: {e:?}"
+        );
+        store.accept();
+        let bad = pando_format::keys::reference("bad");
+        Store::put(store.as_ref(), &bad, b"not a ref".to_vec().into())
+            .await
+            .unwrap();
+        let e = get(&ports, "bad").await.unwrap_err();
+        assert!(
+            matches!(&e, Error::Corrupt(m) if m.starts_with("ref bad: ")),
+            "a ref that does not decode is named: {e:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

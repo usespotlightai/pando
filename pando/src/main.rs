@@ -66,8 +66,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Lists the branches in the store: name, size, writer generation and root.
-    Refs,
+    /// Lists the branches in the store: name, size, writer generation and root. With BRANCH,
+    /// reads that one branch's ref only, and lists nothing when the store has no such branch.
+    Refs { branch: Option<String> },
     /// Creates an empty branch of SIZE bytes.
     Init { name: String, size: u64 },
     /// Creates a branch with the bytes of a disk image.
@@ -205,9 +206,10 @@ impl Command {
             | Command::CheckHost
             | Command::Serve
             | Command::Purge { .. } => None,
-            Command::Refs | Command::Stat | Command::Checkpoints | Command::Gc { delete: false, .. } => {
-                Some(Access::Read)
-            }
+            Command::Refs { .. }
+            | Command::Stat
+            | Command::Checkpoints
+            | Command::Gc { delete: false, .. } => Some(Access::Read),
             Command::Init { .. }
             | Command::Import { .. }
             | Command::Branch { .. }
@@ -281,7 +283,7 @@ impl Cli {
             }
             Command::VolumePlugin(p) => p.resolve(cwd),
             Command::Volume(v) => v.resolve(cwd),
-            Command::Refs
+            Command::Refs { .. }
             | Command::Init { .. }
             | Command::Branch { .. }
             | Command::Checkpoint { .. }
@@ -600,7 +602,7 @@ pub(crate) async fn run(host: &Host, command: Command, out: &Out) -> Result<()> 
     let ports = &host.ports;
     let cache = || host.cache();
     match command {
-        Command::Refs => refs(ports, out).await,
+        Command::Refs { branch } => refs(ports, branch.as_deref(), out).await,
         Command::Init { name, size } => {
             Volume::create(ports, &name, size).await?;
             out.event(json!({"event": "created", "branch": name, "size": size}));
@@ -896,8 +898,20 @@ async fn collect(ports: &Ports, cache: &Arc<Cache>, opts: &GcOptions, out: &Out)
     Ok(())
 }
 
-async fn refs(ports: &Ports, out: &Out) -> Result<()> {
-    for (name, r) in branch::list_branches(ports).await? {
+/// Lists every branch, or with `only` reads that one ref: a branch the store does not have
+/// lists nothing, and a store that fails is an error.
+async fn refs(ports: &Ports, only: Option<&str>, out: &Out) -> Result<()> {
+    let refs = match only {
+        None => branch::list_branches(ports).await?,
+        Some(name) => {
+            let r = branch::get(ports, name).await?;
+            if r.is_none() {
+                out.note(format!("no branch {name}"));
+            }
+            r.map(|r| (name.to_owned(), r)).into_iter().collect()
+        }
+    };
+    for (name, r) in refs {
         let from = r.from.as_ref().map_or_default(|f| format!(" from {f}"));
         out.result(
             format!("{name} {} {} {}{from}", r.size, r.generation, r.root.hash.short()),
@@ -1049,6 +1063,33 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn refs_of_one_branch_reads_only_its_ref() {
+        use pando_engine::sim::{self, StoreOp};
+        let (ports, store, _) = sim::ports(1);
+        Volume::create(&ports, "kept", 4096).await.unwrap();
+        Volume::create(&ports, "other", 4096).await.unwrap();
+        store.refuse(StoreOp::List);
+        let (out, mut lines) = Out::captured();
+        refs(&ports, Some("kept"), &out).await.unwrap();
+        refs(&ports, Some("gone"), &out).await.unwrap();
+        tokio::task::yield_now().await;
+        let mut told = Vec::new();
+        while let Ok(line) = lines.try_recv() {
+            told.push(line);
+        }
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].1.starts_with("kept 4096 "), "{told:?}");
+        assert_eq!(told[1], (false, "no branch gone".to_owned()));
+        assert!(refs(&ports, None, &out).await.is_err(), "the listing needs List");
+        store.accept();
+        store.refuse(StoreOp::Get);
+        assert!(
+            refs(&ports, Some("gone"), &out).await.is_err(),
+            "a failed read is no absent branch"
+        );
+    }
+
     #[test]
     fn only_commands_that_write_may_mark_the_store() {
         let access = |args: &[&str]| {
@@ -1058,6 +1099,7 @@ mod tests {
                 .access()
         };
         assert_eq!(access(&["refs"]), Some(Access::Read));
+        assert_eq!(access(&["refs", "main"]), Some(Access::Read));
         assert_eq!(access(&["stat"]), Some(Access::Read));
         assert_eq!(access(&["checkpoints"]), Some(Access::Read));
         assert_eq!(access(&["gc"]), Some(Access::Read));

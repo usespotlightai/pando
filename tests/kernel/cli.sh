@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The contract docs/cli.md gives Spotlight, on a real device: `check-host --json` finds ublk,
+# `refs --json BRANCH` reports that one ref, or nothing for a branch the store lacks,
 # `attach --json` prints its "attached" line once the device serves, `status --json` reports
 # the branch, a second attach of the live device and a detach of a mounted device exit with 3
 # (in use) and an "error" line, and a detach prints "detached" while the attach prints
@@ -67,6 +68,17 @@ expect "check-host finds ublk" 0 "$W/host.json" '"event":"host"' '"ublk":true'
 pando "$W/c" --json init c $((64 << 20)) >"$W/init.json" 2>>"$W/err.log"
 rc=$?
 expect "init reports the branch" 0 "$W/init.json" '"event":"created"' '"branch":"c"'
+
+pando "$W/c" --json refs c >"$W/ref.json" 2>>"$W/err.log"
+rc=$?
+expect "refs of one branch reports its ref" 0 "$W/ref.json" '"event":"ref"' '"branch":"c"'
+pando "$W/c" --json refs nosuch >"$W/noref.json" 2>>"$W/err.log"
+rc=$?
+if [[ $rc != 0 || -s $W/noref.json ]]; then
+	check "refs of an absent branch lists nothing" "exit $rc: $(cat "$W/noref.json" || true)"
+else
+	check "refs of an absent branch lists nothing" ok
+fi
 
 "$PANDO" --json --remote "s3://$TEST-$RUN" --cache "$W/c" attach c --device "$A" --state "$W/state" \
 	--record false >"$W/attach.json" 2>"$W/attach.log" &
