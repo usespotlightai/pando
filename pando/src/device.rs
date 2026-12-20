@@ -49,6 +49,30 @@ impl std::fmt::Display for StillPublishing {
 
 impl std::error::Error for StillPublishing {}
 
+/// How long a new block device's node may take to appear: the host's device manager makes it
+/// only after the device serves, and on a `/dev` that a container fills it may lag the device
+/// by a while.
+pub(crate) const NODE_WAIT: Duration = Duration::from_secs(10);
+
+/// Waits at most `wait` for the node of block device `dev`.
+pub(crate) async fn appeared(dev: &std::path::Path, wait: Duration) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::os::unix::fs::FileTypeExt;
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::fs::metadata(dev).await {
+            Ok(m) if m.file_type().is_block_device() => return Ok(()),
+            Ok(_) => anyhow::bail!("{} is not a block device", dev.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && tokio::time::Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("{} did not appear within {wait:?}", dev.display()));
+            }
+        }
+    }
+}
+
 /// How an attach ended.
 #[derive(Debug)]
 pub(crate) enum Ended {
@@ -409,6 +433,15 @@ mod linux {
                 return Err(e).with_context(|| format!("start {}", device.display()));
             }
         };
+        if let Err(e) = super::appeared(&device, super::NODE_WAIT).await {
+            if let Err(ae) = fe.abort().await {
+                out.err(format!("stop {}: {ae}", device.display()));
+            }
+            if let Err(fe) = finish(att, &a.name, out).await {
+                out.err(format!("{fe:#}"));
+            }
+            return Err(e).context("the kernel started the device, but the host made no node for it");
+        }
         if let Some(dm) = a.dm.as_deref().filter(|_| !recover)
             && let Err(e) = switch.create(dm, &device, att.volume().size()).await
         {
@@ -925,8 +958,8 @@ mod linux {
         }
     }
 
-    /// The kernel's ublk devices, as an attach finds them and frees a stale one; a fake in
-    /// tests.
+    /// The kernel's ublk devices, as an attach finds them and frees a stale one and a detach
+    /// finds whether to stop one; a fake in tests.
     trait Devices: Sync {
         /// What serves device `id`.
         fn daemon(&self, id: u32) -> impl Future<Output = std::io::Result<Daemon>> + Send;
@@ -934,6 +967,8 @@ mod linux {
         fn remove_stale(&self, id: u32) -> impl Future<Output = std::io::Result<()>> + Send;
         /// Where daemons leave why they could not publish, for the detach that waits for them.
         fn control_dir(&self) -> &Path;
+        /// Waits at most `wait` for the node of block device `dev`.
+        fn appeared(&self, dev: &Path, wait: Duration) -> impl Future<Output = Result<()>> + Send;
     }
 
     /// The devices of this host's kernel.
@@ -950,6 +985,10 @@ mod linux {
 
         fn control_dir(&self) -> &Path {
             Path::new(CONTROL_DIR)
+        }
+
+        fn appeared(&self, dev: &Path, wait: Duration) -> impl Future<Output = Result<()>> + Send {
+            super::appeared(dev, wait)
         }
     }
 
@@ -1009,8 +1048,7 @@ mod linux {
                     ));
                 }
                 out.err(format!(
-                    "{}: no daemon served or held it since it was added or stopped, so it held no write; \
-                     deleted it to attach afresh",
+                    "{}: deleted the stopped device no daemon held; this attach publishes what the branch state holds",
                     device.display()
                 ));
                 Ok(())
@@ -1717,7 +1755,7 @@ mod linux {
     /// Stops ublk device `device`, as [`detach`] does.
     async fn detach_ublk(d: &DetachArgs, device: &Path) -> Result<()> {
         let id = pando_linux::device_id(device)?;
-        if !device.exists() && Path::new(&format!("/dev/ublkc{id}")).exists() {
+        if stopped_already(&Kernel, id, device, d.force).await? {
             delete(id, d.publish_wait).await?;
             return published(Path::new(CONTROL_DIR), id, device);
         }
@@ -1759,6 +1797,29 @@ mod linux {
         drop(lock);
         delete(id, d.publish_wait).await?;
         published(Path::new(CONTROL_DIR), id, device)
+    }
+
+    /// Whether ublk device `device`, number `id`, of `devs` is stopped already, as a detach cut
+    /// off after its stop leaves it, so a detach only waits for its daemon to publish. The kernel
+    /// tells, not the block node, which may appear only a while after the device serves. A
+    /// device a daemon serves, or whose daemon died, is stopped by the detach, which checks its
+    /// users and locks it through its node: unless `force`, it waits up to [`super::NODE_WAIT`]
+    /// for the node.
+    async fn stopped_already(devs: &impl Devices, id: u32, device: &Path, force: bool) -> Result<bool> {
+        let state = devs
+            .daemon(id)
+            .await
+            .with_context(|| format!("state of {}", device.display()))?;
+        match state {
+            Daemon::Stopped => Ok(true),
+            Daemon::Alive | Daemon::Dead if !force => {
+                devs.appeared(device, super::NODE_WAIT)
+                    .await
+                    .context("`detach --force` stops it without checking its users")?;
+                Ok(false)
+            }
+            Daemon::Alive | Daemon::Dead | Daemon::NoDevice => Ok(false),
+        }
     }
 
     /// Deletes stopped ublk device `id` as [`pando_linux::delete`] does; [`StillPublishing`]
@@ -2197,6 +2258,8 @@ mod linux {
             busy: bool,
             removed: std::sync::atomic::AtomicBool,
             control: tempfile::TempDir,
+            /// How long after the call the device's node appears; never when `None`.
+            node_after: Option<Duration>,
         }
 
         impl FakeDevices {
@@ -2206,6 +2269,15 @@ mod linux {
                     busy,
                     removed: std::sync::atomic::AtomicBool::new(false),
                     control: tempfile::tempdir().unwrap(),
+                    node_after: Some(Duration::ZERO),
+                }
+            }
+
+            /// A device whose node appears `after` a detach asks for it, or never.
+            fn with_node_after(state: Daemon, after: Option<Duration>) -> FakeDevices {
+                FakeDevices {
+                    node_after: after,
+                    ..FakeDevices::new(state, false)
                 }
             }
 
@@ -2234,6 +2306,19 @@ mod linux {
             fn control_dir(&self) -> &Path {
                 self.control.path()
             }
+
+            async fn appeared(&self, dev: &Path, wait: Duration) -> Result<()> {
+                match self.node_after {
+                    Some(after) if after <= wait => {
+                        tokio::time::sleep(after).await;
+                        Ok(())
+                    }
+                    _ => {
+                        tokio::time::sleep(wait).await;
+                        bail!("{} did not appear within {wait:?}", dev.display())
+                    }
+                }
+            }
         }
 
         const DEV: &str = "/dev/ublkb7";
@@ -2261,7 +2346,7 @@ mod linux {
             assert_eq!(began.elapsed(), Duration::ZERO, "it does not wait for a daemon");
             assert_eq!(said.len(), 1, "{said:?}");
             assert!(
-                said[0].starts_with("/dev/ublkb7: no daemon served or held it"),
+                said[0].starts_with("/dev/ublkb7: deleted the stopped device no daemon held;"),
                 "{said:?}"
             );
         }
@@ -2344,6 +2429,70 @@ mod linux {
                     .0
                     .unwrap()
             );
+        }
+
+        #[tokio::test]
+        async fn an_attach_waits_for_a_block_node_and_no_longer() {
+            let dir = tempfile::tempdir().unwrap();
+            let missing = dir.path().join("ublkb7");
+            let began = Instant::now();
+            let e = super::super::appeared(&missing, Duration::from_millis(100))
+                .await
+                .unwrap_err();
+            assert!(format!("{e:#}").contains("did not appear within 100ms"), "{e:#}");
+            assert!(began.elapsed() >= Duration::from_millis(100));
+
+            std::fs::write(&missing, b"").unwrap();
+            let e = super::super::appeared(&missing, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert!(format!("{e:#}").contains("is not a block device"), "{e:#}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_detach_stops_a_live_device_whose_node_comes_late() {
+            let devs = FakeDevices::with_node_after(Daemon::Alive, Some(Duration::from_millis(3)));
+            let began = tokio::time::Instant::now();
+
+            let stopped = stopped_already(&devs, 7, Path::new(DEV), false).await.unwrap();
+
+            assert!(!stopped, "a device a daemon serves is stopped, not waited for");
+            assert_eq!(began.elapsed(), Duration::from_millis(3), "it waits for the node");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_detach_of_a_live_device_with_no_node_fails_within_the_node_wait() {
+            for state in [Daemon::Alive, Daemon::Dead] {
+                let devs = FakeDevices::with_node_after(state, None);
+                let began = tokio::time::Instant::now();
+
+                let e = stopped_already(&devs, 7, Path::new(DEV), false)
+                    .await
+                    .unwrap_err();
+
+                assert!(format!("{e:#}").contains("did not appear"), "{e:#}");
+                assert!(format!("{e:#}").contains("detach --force"), "{e:#}");
+                assert_eq!(began.elapsed(), super::super::NODE_WAIT, "{state:?}");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_forced_detach_stops_a_live_device_without_its_node() {
+            let devs = FakeDevices::with_node_after(Daemon::Alive, None);
+            let began = tokio::time::Instant::now();
+
+            assert!(!stopped_already(&devs, 7, Path::new(DEV), true).await.unwrap());
+            assert_eq!(began.elapsed(), Duration::ZERO);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn only_the_kernel_says_a_device_is_stopped_already() {
+            let gone = FakeDevices::with_node_after(Daemon::Stopped, None);
+            assert!(stopped_already(&gone, 7, Path::new(DEV), false).await.unwrap());
+            let there = FakeDevices::new(Daemon::Stopped, false);
+            assert!(stopped_already(&there, 7, Path::new(DEV), false).await.unwrap());
+            let none = FakeDevices::with_node_after(Daemon::NoDevice, None);
+            assert!(!stopped_already(&none, 7, Path::new(DEV), false).await.unwrap());
         }
     }
 }

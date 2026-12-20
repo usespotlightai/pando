@@ -6,7 +6,8 @@
 # (in use) and an "error" line, and a detach prints "detached" while the attach prints
 # "published" and exits 0. A device added but never started, as a `pando serve` stopped while it
 # attaches leaves one, is in use while a process holds it or while it is younger than 30 s; then
-# `attach --recover=auto` deletes it and attaches the branch afresh. ublk id 80.
+# `attach --recover=auto` deletes it and attaches the branch afresh. A detach whose device node
+# comes late stops the device. ublk id 80.
 TEST=cli
 # shellcheck source=SCRIPTDIR/lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -175,14 +176,24 @@ elif cc -O2 -o "$W/ublk-add" "$HERE/ublk-add.c" 2>"$W/cc.log" && "$W/ublk-add" "
 	if [[ $rc = 0 ]] && usable "$A"; then
 		expect "a device no daemon started is deleted and the branch attached afresh" 0 "$W/stale.json" \
 			'"event":"attached"' '"recovered":false'
-		if grep -q "deleted it to attach afresh" "$W/stale.log"; then
+		if grep -q "deleted the stopped device" "$W/stale.log"; then
 			check "the attach says it deleted the device" ok
 		else
 			check "the attach says it deleted the device" "$(tail -2 "$W/stale.log" | tr '\n' ' ' || true)"
 		fi
-		"$PANDO" --json detach --device "$A" >"$W/detach2.json" 2>>"$W/err.log"
+		# A node that appears only after the device serves, as on a /dev that a container
+		# fills: the detach stops the live device once the node is there, and never takes it
+		# for one stopped already, whose publish it would wait for in vain.
+		devt=$(cat "/sys/block/${A#/dev/}/dev")
+		rm -f "$A"
+		"$PANDO" --json detach --device "$A" --publish-wait 30s >"$W/detach2.json" 2>>"$W/err.log" &
+		detacher=$!
+		sleep 1
+		mknod "$A" b "${devt%:*}" "${devt#*:}"
+		wait "$detacher"
 		rc=$?
-		expect "the fresh attach detaches" 0 "$W/detach2.json" '"event":"detached"'
+		expect "a detach whose device node comes late stops the device" 0 "$W/detach2.json" \
+			'"event":"detached"'
 		exited "$pid" 300 && wait "$pid"
 		pid=
 	else

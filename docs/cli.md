@@ -34,8 +34,8 @@ drained prints `drained` instead:
 
 ## Readiness
 
-`attach` prints its `attached` line once the device serves: a program may then make or mount the
-file system on `block_device`. Under systemd with `Type=notify` the attach also sends `READY=1`
+`attach` prints its `attached` line once the device serves and its node is in `/dev`: a program
+may then make or mount the file system on `block_device`. Under systemd with `Type=notify` the attach also sends `READY=1`
 then.
 
 ## Events
