@@ -642,9 +642,10 @@ impl<H: Host> Plugin<H> {
         }
     }
 
-    /// Whether `store` holds branch `name`.
+    /// Whether `store` holds branch `name`: one read of its ref, whatever the number of
+    /// branches in the store. A store that fails is an error, not an absent branch.
     async fn branch_exists(&self, store: &str, name: &str) -> Result<bool> {
-        let refs = self.run(store, store, &["refs".as_ref()]).await?;
+        let refs = self.run(store, store, &["refs".as_ref(), name.as_ref()]).await?;
         Ok(refs.iter().any(|e| e["event"] == "ref" && e["branch"] == name))
     }
 
@@ -1283,6 +1284,8 @@ mod tests {
         /// The next sends that find no daemon, and how each fails.
         unserved: u32,
         unserved_as: Option<std::io::ErrorKind>,
+        /// `refs` fails as an unreachable store does.
+        store_down: bool,
     }
 
     impl Answers for VecDeque<Answered> {
@@ -1327,8 +1330,13 @@ mod tests {
             let mut out = VecDeque::new();
             let mut event = |v: Value| out.push_back(Answered::Out(v.to_string()));
             match a[0].as_str() {
+                "refs" if st.store_down => {
+                    out.push_back(Answered::Err("the store did not answer".into()));
+                    out.push_back(Answered::Exit(Failure::StoreUnreachable.code()));
+                    return Ok(out);
+                }
                 "refs" => {
-                    for b in &st.branches {
+                    for b in st.branches.iter().filter(|b| a.get(1).is_none_or(|n| n == *b)) {
                         event(json!({"event": "ref", "branch": b}));
                     }
                 }
@@ -1452,6 +1460,54 @@ mod tests {
 
     fn opts(store: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("store".into(), store.into()), ("size".into(), "64M".into())])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn create_and_remove_read_only_the_ref_of_their_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(dir.path(), Fake::default());
+        p.host
+            .state()
+            .branches
+            .extend(["base".to_owned(), "other".to_owned()]);
+        let from = |b: &str| BTreeMap::from([("store".into(), "t".into()), ("from".into(), b.into())]);
+
+        p.create("base", &from("base"), &stays()).await.unwrap();
+        p.create("made", &from("base"), &stays()).await.unwrap();
+        p.remove("made").await.unwrap();
+
+        let refs: Vec<String> = p
+            .host
+            .state()
+            .ran
+            .iter()
+            .filter(|c| c.starts_with("refs"))
+            .cloned()
+            .collect();
+        assert_eq!(refs, ["refs base", "refs made", "refs made"]);
+        assert!(!p.host.ran("branch base base"), "an existing branch is adopted");
+        assert!(p.host.ran("branch base made") && p.host.ran("delete made"));
+        assert!(p.host.state().branches.contains("base"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_fails_is_not_taken_for_an_absent_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(dir.path(), Fake::default());
+        new_volume(&p, "made").await;
+        p.host.state().store_down = true;
+
+        let e = p.create("v", &opts("t"), &stays()).await.unwrap_err();
+        assert_eq!(Failure::of(&e), Failure::StoreUnreachable, "{e:#}");
+        let e = p.remove("made").await.unwrap_err();
+        assert_eq!(Failure::of(&e), Failure::StoreUnreachable, "{e:#}");
+
+        assert!(
+            !p.host.ran("init v") && !p.host.ran("delete"),
+            "{:?}",
+            p.host.state().ran
+        );
+        assert!(p.host.state().branches.contains("made"));
     }
 
     #[tokio::test(start_paused = true)]

@@ -195,6 +195,7 @@ A host that attaches it takes it over, and the host that had it can no longer wr
 
 ```bash
 pando refs          # the branches in the bucket
+pando refs run-1    # one branch, if the bucket has it
 pando checkpoints   # the checkpoints
 pando status        # the branches attached on this host, and how far behind their uploads are
 pando delete run-1  # delete a branch you no longer need

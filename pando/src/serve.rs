@@ -95,6 +95,14 @@ impl Out {
         self.send(to, s.into());
     }
 
+    /// Writes one line for a person to standard output; with `--json`, nothing, as no event
+    /// stands for it.
+    pub(crate) fn note(&self, s: impl Into<String>) {
+        if !self.json {
+            self.send(Stream::Out, s.into());
+        }
+    }
+
     /// Writes one line to standard error.
     pub(crate) fn err(&self, s: impl Into<String>) {
         self.send(Stream::Err, s.into());

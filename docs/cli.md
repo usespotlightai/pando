@@ -134,10 +134,14 @@ status 500.
 | `publish` | `published` | `device` or `fuse`, `took_ms` |
 | `advance` | `advanced` | `branch`, `to` |
 | `delete` | `deleted` | `branch` |
-| `refs` | `ref`, one per line | `branch`, `size`, `generation`, `root`, `from` |
+| `refs [BRANCH]` | `ref`, one per line | `branch`, `size`, `generation`, `root`, `from` |
 | `resize` | `resized` | `device`, `size` |
 | `base` | `base` | `branch`, `built`, `chunks`, `took_ms` |
 | `follow --once` | `followed` | `built` |
 | `gc` | `gc` | the counts of the report: `live`, `live_bytes`, `used_bytes`, `dead`, `dead_bytes`, `deleted`, `current_writer`, `young`, `needed_by_kept`, `revived`, `stale_change_lists`, `stale_log_records` |
 | `stat` | `stat` | `branches`, `segments`, `segment_bytes`, `change_lists` |
 | `purge` | `purged-part`, one per part as it finishes, then `purged` | `part`, `objects`; then `remote`, `objects`, `bytes`, `took_ms` |
+
+`refs BRANCH` reads only that branch's ref: one GET, however many branches the store holds.
+When the store has no such branch it exits 0 and, with `--json`, prints nothing; a store that
+fails exits nonzero, as above.
