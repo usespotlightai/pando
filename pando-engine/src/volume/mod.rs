@@ -2240,6 +2240,48 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn gc_between_a_pack_before_the_take_and_its_publish_keeps_the_segments() {
+        let (ports, store, _) = sim::ports(1);
+        branch(&ports, "main").await;
+        let key = pando_format::keys::reference("main");
+        store.hold(StoreOp::Update, &key);
+        let a = Volume::open_then(&ports, host(&ports, "/a").await, Path::new("/a"), "main")
+            .await
+            .unwrap();
+        a.write_at(&data(1, 10), 100).await.unwrap();
+        let (published, report) = tokio::join!(a.checkpoint(), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                store.keys(pando_format::keys::SEGMENTS).len(),
+                2,
+                "the pass packed"
+            );
+            let opts = crate::gc::GcOptions {
+                delete: true,
+                keep_young: Duration::ZERO,
+                ..crate::gc::GcOptions::default()
+            };
+            let report = crate::gc::collect(&host(&ports, "/g").await, ports.clock.as_ref(), &opts)
+                .await
+                .unwrap();
+            store.release(StoreOp::Update, &key);
+            report
+        });
+        published.unwrap();
+        assert_eq!(
+            (report.dead, report.current_writer),
+            (0, 1),
+            "GC keeps the segment of the writer that takes the next generation: {report:?}"
+        );
+        a.close().await;
+        let c = Volume::open(&ports, host(&ports, "/c").await, Path::new("/c"), "main")
+            .await
+            .unwrap();
+        assert_eq!(read(&c, 100, 10).await, data(1, 10));
+        c.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_pass_packed_before_a_lost_generation_take_publishes_nothing() {
         let (ports, store, _) = sim::ports(1);
         branch(&ports, "main").await;
