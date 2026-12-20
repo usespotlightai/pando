@@ -56,19 +56,21 @@ pub(crate) const NODE_WAIT: Duration = Duration::from_secs(10);
 
 /// Waits at most `wait` for the node of block device `dev`.
 pub(crate) async fn appeared(dev: &std::path::Path, wait: Duration) -> anyhow::Result<()> {
-    use anyhow::Context;
     use std::os::unix::fs::FileTypeExt;
+
+    use anyhow::Context;
     let until = tokio::time::Instant::now() + wait;
     loop {
         match tokio::fs::metadata(dev).await {
             Ok(m) if m.file_type().is_block_device() => return Ok(()),
             Ok(_) => anyhow::bail!("{} is not a block device", dev.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && tokio::time::Instant::now() < until => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if tokio::time::Instant::now() >= until {
+                    anyhow::bail!("no node for {} after {wait:?}", dev.display());
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Err(e) => {
-                return Err(e).with_context(|| format!("{} did not appear within {wait:?}", dev.display()));
-            }
+            Err(e) => return Err(e).with_context(|| format!("look for {}", dev.display())),
         }
     }
 }
@@ -433,14 +435,14 @@ mod linux {
                 return Err(e).with_context(|| format!("start {}", device.display()));
             }
         };
-        if let Err(e) = super::appeared(&device, super::NODE_WAIT).await {
+        if let Err(e) = node_for(&Kernel, &device, recover).await {
             if let Err(ae) = fe.abort().await {
                 out.err(format!("stop {}: {ae}", device.display()));
             }
             if let Err(fe) = finish(att, &a.name, out).await {
                 out.err(format!("{fe:#}"));
             }
-            return Err(e).context("the kernel started the device, but the host made no node for it");
+            return Err(e);
         }
         if let Some(dm) = a.dm.as_deref().filter(|_| !recover)
             && let Err(e) = switch.create(dm, &device, att.volume().size()).await
@@ -990,6 +992,17 @@ mod linux {
         fn appeared(&self, dev: &Path, wait: Duration) -> impl Future<Output = Result<()>> + Send {
             super::appeared(dev, wait)
         }
+    }
+
+    /// Waits up to [`super::NODE_WAIT`] for the node of `device`, which this attach started,
+    /// unless it took the device over (`recover`): a device that was there already gets no new
+    /// event, so its node may never come, and a file system may still be mounted on it, which a
+    /// stop of the device would cut off.
+    async fn node_for(devs: &impl Devices, device: &Path, recover: bool) -> Result<()> {
+        if recover {
+            return Ok(());
+        }
+        devs.appeared(device, super::NODE_WAIT).await
     }
 
     /// Whether this attach takes over ublk device `device`, number `id`, of a daemon that
@@ -1815,7 +1828,7 @@ mod linux {
             Daemon::Alive | Daemon::Dead if !force => {
                 devs.appeared(device, super::NODE_WAIT)
                     .await
-                    .context("`detach --force` stops it without checking its users")?;
+                    .map_err(|e| anyhow::anyhow!("{e:#}; `detach --force` stops it"))?;
                 Ok(false)
             }
             Daemon::Alive | Daemon::Dead | Daemon::NoDevice => Ok(false),
@@ -2315,7 +2328,7 @@ mod linux {
                     }
                     _ => {
                         tokio::time::sleep(wait).await;
-                        bail!("{} did not appear within {wait:?}", dev.display())
+                        bail!("no node for {} after {wait:?}", dev.display())
                     }
                 }
             }
@@ -2439,7 +2452,8 @@ mod linux {
             let e = super::super::appeared(&missing, Duration::from_millis(100))
                 .await
                 .unwrap_err();
-            assert!(format!("{e:#}").contains("did not appear within 100ms"), "{e:#}");
+            assert!(format!("{e:#}").starts_with("no node for "), "{e:#}");
+            assert!(format!("{e:#}").ends_with("ublkb7 after 100ms"), "{e:#}");
             assert!(began.elapsed() >= Duration::from_millis(100));
 
             std::fs::write(&missing, b"").unwrap();
@@ -2447,6 +2461,23 @@ mod linux {
                 .await
                 .unwrap_err();
             assert!(format!("{e:#}").contains("is not a block device"), "{e:#}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_attach_that_takes_a_device_over_never_waits_for_its_node() {
+            let devs = FakeDevices::with_node_after(Daemon::Dead, None);
+            let began = tokio::time::Instant::now();
+
+            node_for(&devs, Path::new(DEV), true).await.unwrap();
+
+            assert_eq!(
+                began.elapsed(),
+                Duration::ZERO,
+                "nor fails, so nothing stops the device"
+            );
+            let e = node_for(&devs, Path::new(DEV), false).await.unwrap_err();
+            assert_eq!(format!("{e:#}"), "no node for /dev/ublkb7 after 10s");
+            assert_eq!(began.elapsed(), super::super::NODE_WAIT, "a device it started");
         }
 
         #[tokio::test(start_paused = true)]
@@ -2470,8 +2501,10 @@ mod linux {
                     .await
                     .unwrap_err();
 
-                assert!(format!("{e:#}").contains("did not appear"), "{e:#}");
-                assert!(format!("{e:#}").contains("detach --force"), "{e:#}");
+                assert_eq!(
+                    format!("{e:#}"),
+                    "no node for /dev/ublkb7 after 10s; `detach --force` stops it"
+                );
                 assert_eq!(began.elapsed(), super::super::NODE_WAIT, "{state:?}");
             }
         }
