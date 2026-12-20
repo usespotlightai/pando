@@ -114,7 +114,13 @@ plugin's events and exits with the status of the plugin's failure, as above.
 `volume checkpoint` works on a volume that is mounted: it syncs the volume's file system,
 publishes the branch, and checkpoints what the store then holds, which is what the file system
 held at the sync, as a crash would leave it. Writes during the checkpoint may or may not be in
-it. A volume that is not attached is checkpointed as the store holds it.
+it. A volume that is not attached is checkpointed as the store holds it. A volume that no
+container mounts but that waits out `--release-after` attached is released first, so its
+checkpoint is the same as once it is released.
+
+`pando volume-plugin --release-after DURATION` (default `30s`) keeps a volume attached and mounted
+for that long after its last unmount, so that a mount in that time, as Docker makes for each
+`docker cp` into a container, joins it at once; `0` releases it at the last unmount.
 
 The control socket takes `POST` requests with a JSON body, `/Pando.Checkpoint` with `Volume` and
 `Checkpoint`, `/Pando.DeleteCheckpoint` with `Store` and `Checkpoint`, and `/Pando.Checkpoints`
