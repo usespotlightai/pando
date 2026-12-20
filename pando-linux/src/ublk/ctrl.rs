@@ -26,6 +26,8 @@ pub(crate) const F_CMD_IOCTL_ENCODE: u64 = 1 << 6;
 pub(crate) const F_UPDATE_SIZE: u64 = 1 << 10;
 pub(crate) const F_NO_AUTO_PART_SCAN: u64 = 1 << 18;
 
+/// Not serving: added but not started yet, or stopped. It has no block device.
+pub(crate) const STATE_DEAD: u16 = 0;
 pub(crate) const STATE_QUIESCED: u16 = 2;
 pub(crate) const STATE_FAIL_IO: u16 = 3;
 

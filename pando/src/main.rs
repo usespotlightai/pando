@@ -418,6 +418,11 @@ impl Host {
         }
     }
 
+    /// How many attaches run.
+    fn attaches_running(&self) -> usize {
+        *self.attaches.borrow()
+    }
+
     /// Waits until no attach runs.
     async fn no_attaches(&self) {
         let _ = self.attaches.subscribe().wait_for(|n| *n == 0).await;
@@ -677,7 +682,6 @@ pub(crate) async fn run(host: &Host, command: Command, out: &Out) -> Result<()> 
             collect(ports, &cache().await?, &opts, out).await
         }
         Command::Attach(a) => {
-            let _busy = host.attaching();
             scope::bind(&a.state, &host.identity)?;
             let ended = device::attach(ports, cache().await?, a, host.identity.clone(), out).await?;
             host.ended(ended)

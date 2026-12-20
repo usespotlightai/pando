@@ -251,21 +251,171 @@ pub async fn daemon_dead(id: u32) -> io::Result<bool> {
 pub enum Daemon {
     /// There is no device `id`, as after a reboot.
     NoDevice,
-    /// A daemon serves the device, or one is starting it.
+    /// A daemon serves the device.
     Alive,
     /// The daemon died: ublk holds the device's I/O (quiesced) or fails it.
     Dead,
+    /// No daemon serves the device: it was added but not started, or stopped but not deleted.
+    /// It has no block device and holds no I/O. A daemon may still hold it while it starts the
+    /// device or publishes its branch after a stop; [`remove_stale`] deletes it once none does.
+    Stopped,
 }
 
 /// What serves device `id`.
 pub async fn daemon(id: u32) -> io::Result<Daemon> {
     blocking(move || match Ctrl::open()?.info(id) {
-        Ok(i) if i.state == ctrl::STATE_QUIESCED || i.state == ctrl::STATE_FAIL_IO => Ok(Daemon::Dead),
-        Ok(_) => Ok(Daemon::Alive),
+        Ok(i) => Ok(state_daemon(i.state)),
         Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(Daemon::NoDevice),
         Err(e) => Err(e),
     })
     .await
+}
+
+/// What serves a device in ublk state `state`. A state this code does not know is taken for a
+/// live daemon, which nothing takes over or deletes.
+fn state_daemon(state: u16) -> Daemon {
+    match state {
+        ctrl::STATE_QUIESCED | ctrl::STATE_FAIL_IO => Daemon::Dead,
+        ctrl::STATE_DEAD => Daemon::Stopped,
+        _ => Daemon::Alive,
+    }
+}
+
+/// How long a device must have been there before [`remove_stale`] takes it for one no daemon
+/// starts: a daemon opens the character device within moments of adding the device.
+pub const STALE_AGE: Duration = Duration::from_secs(30);
+
+/// Deletes [`Daemon::Stopped`] device `id` that no process holds, as a daemon stopped while it
+/// started the device leaves it, or a detach cut off after its stop. Such a device never served
+/// I/O, or its daemon took every request before the stop removed its block device, so it holds
+/// no write. Fails with [`io::ErrorKind::ResourceBusy`] and leaves the device as it is when it
+/// is not stopped, when its character device `/dev/ublkcN` is missing or was made less than
+/// [`STALE_AGE`] ago, or while a process holds it: a daemon starting the device, or publishing
+/// its branch after a stop. It holds the character device while it checks the state again, so
+/// no daemon starts the device meanwhile, and deletes the device only if it is still the one it
+/// checked. A device that is gone already is fine.
+pub async fn remove_stale(id: u32) -> io::Result<()> {
+    blocking(move || {
+        let busy = |why: String| io::Error::new(io::ErrorKind::ResourceBusy, why);
+        let not_stopped = |state: u16| {
+            busy(format!(
+                "ublk device {id} is in state {state}, so a daemon serves it or holds its I/O"
+            ))
+        };
+        let mut c = Ctrl::open()?;
+        match c.info(id) {
+            Ok(i) if i.state == ctrl::STATE_DEAD => {}
+            Ok(i) => return Err(not_stopped(i.state)),
+            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        if Path::new(&format!("/sys/block/ublkb{id}")).exists() {
+            return Err(busy(format!("ublk device {id} still has its block device")));
+        }
+        let cdev = cdev_path(id);
+        let Some((was, made)) = node(id)? else {
+            return Err(busy(format!(
+                "{} is not there yet: a daemon may be starting the device",
+                cdev.display()
+            )));
+        };
+        let age = made.elapsed().unwrap_or_default();
+        if age < STALE_AGE {
+            return Err(busy(format!(
+                "ublk device {id} was added {age:.0?} ago and has not started: a daemon may be starting it"
+            )));
+        }
+        let held = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&cdev)
+        {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                return Err(busy(format!(
+                    "a process holds {}: a daemon starting the device, or publishing its branch after a stop",
+                    cdev.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if node_of(&held.metadata()?) != was {
+            return Ok(());
+        }
+        match c.info(id) {
+            Ok(i) if i.state == ctrl::STATE_DEAD => {}
+            Ok(i) => return Err(not_stopped(i.state)),
+            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        drop(held);
+        del_dev(id, Some(was))
+    })
+    .await
+}
+
+/// The character device of device `id`.
+fn cdev_path(id: u32) -> std::path::PathBuf {
+    Path::new("/dev").join(format!("ublkc{id}"))
+}
+
+/// What tells device `id` from a later device with the same id: the inode of its character
+/// device, which the kernel makes anew for each device. Missing when there is none.
+type Node = (u64, u64);
+
+fn node_of(m: &std::fs::Metadata) -> Node {
+    use std::os::unix::fs::MetadataExt;
+    (m.ino(), m.rdev())
+}
+
+/// The [`Node`] of device `id`, and when its character device was made; `None` when there is
+/// none.
+fn node(id: u32) -> io::Result<Option<(Node, std::time::SystemTime)>> {
+    match std::fs::metadata(cdev_path(id)) {
+        Ok(m) => Ok(Some((node_of(&m), m.modified()?))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Deletes stopped device `id` if it is still the device whose character device was `was`
+/// (`None`: there was none), waiting at most [`RELEASE_WAIT`] for the kernel to free it. A device
+/// that is gone, or that is a later one with the same id, is left as it is.
+fn del_dev(id: u32, was: Option<Node>) -> io::Result<()> {
+    within(RELEASE_WAIT, move || {
+        if node(id)?.map(|(n, _)| n) != was {
+            return Ok(());
+        }
+        match Ctrl::open()?.cmd(ctrl::CMD_DEL_DEV, id, 0, None) {
+            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(()),
+            r => r,
+        }
+    })
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!(
+                    "no daemon holds ublk device {id}, but its delete did not finish within \
+                     {RELEASE_WAIT:?}: a mount or an open file still holds /dev/ublkb{id}, and the \
+                     kernel frees it once they let go of it"
+                ),
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// Sets a flag when dropped: a blocking task whose caller went away sees it and stops.
+struct Cancel(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Sets the size of started device `id` to `size` bytes, a multiple of 4 KiB. The volume it
@@ -284,10 +434,15 @@ pub async fn stop(id: u32) -> io::Result<()> {
 /// [`io::ErrorKind::TimedOut`] when the daemon still holds it. It then waits at most 10 s for
 /// the kernel to free the device: a mount or an open file that still holds the stopped device
 /// fails the delete with [`io::ErrorKind::ResourceBusy`], and the kernel frees the device once
-/// they let go of it.
+/// they let go of it. Dropping the future stops the wait, so a delete whose caller went away
+/// never deletes a later device with the same id; nor does one that finds the id taken by a
+/// later device.
 pub async fn delete(id: u32, publish_wait: Duration) -> io::Result<()> {
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel = Cancel(Arc::clone(&cancelled));
     blocking(move || {
-        wait_released(&Path::new("/dev").join(format!("ublkc{id}")), publish_wait).map_err(|e| {
+        let was = node(id)?.map(|(n, _)| n);
+        wait_released(&cdev_path(id), publish_wait, &cancelled).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
                 io::Error::new(
                     e.kind(),
@@ -300,32 +455,22 @@ pub async fn delete(id: u32, publish_wait: Duration) -> io::Result<()> {
                 e
             }
         })?;
-        within(RELEASE_WAIT, move || {
-            Ctrl::open()?.cmd(ctrl::CMD_DEL_DEV, id, 0, None)
-        })
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
-                io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    format!(
-                        "the daemon of ublk device {id} let go of it, which a live daemon does after \
-                         its publish, but the delete did not finish within {RELEASE_WAIT:?}: a mount or an open file \
-                         still holds /dev/ublkb{id}, and the kernel frees it once they let go of it"
-                    ),
-                )
-            } else {
-                e
-            }
-        })
+        del_dev(id, was)
     })
     .await
 }
 
 /// Waits at most `wait` until no daemon holds the ublk character device `cdev`, which only one
-/// process may open at a time.
-fn wait_released(cdev: &Path, wait: Duration) -> io::Result<()> {
+/// process may open at a time; [`io::ErrorKind::Interrupted`] once `cancelled` is set.
+fn wait_released(cdev: &Path, wait: Duration, cancelled: &std::sync::atomic::AtomicBool) -> io::Result<()> {
     let t0 = Instant::now();
     loop {
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("the wait for {} was given up", cdev.display()),
+            ));
+        }
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -401,7 +546,53 @@ mod tests {
     }
 
     #[test]
+    fn only_a_stopped_device_reads_as_stopped() {
+        assert_eq!(state_daemon(ctrl::STATE_DEAD), Daemon::Stopped);
+        assert_eq!(state_daemon(1), Daemon::Alive, "live");
+        assert_eq!(state_daemon(ctrl::STATE_QUIESCED), Daemon::Dead);
+        assert_eq!(state_daemon(ctrl::STATE_FAIL_IO), Daemon::Dead);
+        assert_eq!(
+            state_daemon(9),
+            Daemon::Alive,
+            "a state this code does not know is left alone"
+        );
+    }
+
+    #[test]
+    fn a_missing_device_has_no_node() {
+        assert!(node(987_654).unwrap().is_none());
+    }
+
+    #[test]
     fn a_missing_character_device_is_released() {
-        wait_released(Path::new("/dev/ublkc987654"), Duration::ZERO).unwrap();
+        let no = std::sync::atomic::AtomicBool::new(false);
+        wait_released(Path::new("/dev/ublkc987654"), Duration::ZERO, &no).unwrap();
+    }
+
+    #[test]
+    fn a_wait_whose_caller_went_away_stops_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let yes = std::sync::atomic::AtomicBool::new(true);
+        let e = wait_released(dir.path(), Duration::from_secs(3600), &yes).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_delete_cancels_its_wait() {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop(Cancel(Arc::clone(&cancelled)));
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_node_tells_a_file_from_a_later_one_at_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c");
+        std::fs::write(&p, b"").unwrap();
+        let first = node_of(&std::fs::metadata(&p).unwrap());
+        let keep = dir.path().join("kept");
+        std::fs::rename(&p, &keep).unwrap();
+        std::fs::write(&p, b"").unwrap();
+        assert_ne!(node_of(&std::fs::metadata(&p).unwrap()), first);
     }
 }

@@ -3,17 +3,13 @@
 
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use crate::device::{NODE_WAIT, appeared};
 use crate::serve::{Answered, Request};
-
-/// How long a new device's node may take to appear.
-const NODE_WAIT: Duration = Duration::from_secs(10);
 
 /// The answer of a `pando serve` to one command, a line at a time.
 pub(super) trait Answers: Send {
@@ -116,24 +112,6 @@ impl Host for System {
         let mut magic = [0u8; 2];
         f.read_exact(&mut magic).await?;
         Ok(magic == [0x53, 0xef])
-    }
-}
-
-/// Waits at most `wait` for the node of block device `dev`, which the host's device manager
-/// may make only after the device serves.
-async fn appeared(dev: &Path, wait: Duration) -> Result<()> {
-    let until = tokio::time::Instant::now() + wait;
-    loop {
-        match tokio::fs::metadata(dev).await {
-            Ok(m) if m.file_type().is_block_device() => return Ok(()),
-            Ok(_) => bail!("{} is not a block device", dev.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && tokio::time::Instant::now() < until => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("{} did not appear within {wait:?}", dev.display()));
-            }
-        }
     }
 }
 

@@ -24,17 +24,22 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::exit::Failure;
 use crate::{Cli, Command, Drained, Host};
 
 /// How long a daemon told twice to stop still waits for its attaches to commit their writes.
 const LAST_WAIT: Duration = Duration::from_secs(10);
+/// How long a stopping daemon whose attaches ended waits for the other requests under way, as a
+/// `detach` that waited for one of them to publish and now deletes its device.
+const REQUESTS_WAIT: Duration = Duration::from_secs(5);
 /// How often the daemon tells how many segment uploads it runs at once, when that changed.
 const UPLOADS_EVERY: Duration = Duration::from_secs(60);
 /// How long the daemon waits after an accept failed, as one does when it has no file
@@ -153,6 +158,8 @@ pub(crate) async fn serve(host: Arc<Host>, socket: &Path) -> Result<()> {
     crate::device::notify("READY=1");
     let mut told = None;
     let mut every = tokio::time::interval(UPLOADS_EVERY);
+    let requests = Arc::new(watch::Sender::new(0usize));
+    let (stop, stopping) = watch::channel(false);
     loop {
         let (c, _) = tokio::select! {
             r = l.accept() => match r {
@@ -176,13 +183,17 @@ pub(crate) async fn serve(host: Arc<Host>, socket: &Path) -> Result<()> {
             () = signals.next() => break,
         };
         let host = Arc::clone(&host);
+        let request = Counted::new(&requests);
+        let stopping = stopping.clone();
         tokio::spawn(async move {
-            if let Err(e) = answer(host, c).await {
+            let _request = request;
+            if let Err(e) = answer(host, c, stopping).await {
                 eprintln!("request: {e:#}");
             }
         });
     }
     crate::device::notify("STOPPING=1");
+    stop.send_replace(true);
     drop(l);
     let _ = std::fs::remove_file(socket);
     eprintln!("stopping: no more requests; waiting for the attaches to drain");
@@ -192,7 +203,35 @@ pub(crate) async fn serve(host: Arc<Host>, socket: &Path) -> Result<()> {
             let _ = tokio::time::timeout(LAST_WAIT, host.no_attaches()).await;
         }
     }
+    let attaches = host.attaches_running();
+    if attaches > 0 {
+        eprintln!("stopping: cut off {attaches} attaches; the next attach of each branch finishes them");
+        return Ok(());
+    }
+    let mut left = requests.subscribe();
+    if tokio::time::timeout(REQUESTS_WAIT, left.wait_for(|n| *n == 0))
+        .await
+        .is_err()
+    {
+        eprintln!("stopping: cut off {} requests still under way", *left.borrow());
+    }
     Ok(())
+}
+
+/// Counts a request in a counter while it lives.
+struct Counted(Arc<watch::Sender<usize>>);
+
+impl Counted {
+    fn new(counter: &Arc<watch::Sender<usize>>) -> Counted {
+        counter.send_modify(|n| *n += 1);
+        Counted(Arc::clone(counter))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 /// Whether an accept that failed with `e` may pass once the daemon closes files or frees
@@ -250,8 +289,11 @@ fn bind_in(private: &Path, socket: &Path) -> Result<UnixListener> {
 }
 
 /// Runs the request on `c` and writes its output to the client. An attach goes on once its
-/// client has gone, and its lines then go to this daemon's own standard output and error.
-async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
+/// client has gone, and its lines then go to this daemon's own standard output and error. An
+/// attach counts in [`Host::attaches`] until its answer is written, so a stopping daemon does
+/// not exit between its publish and the line that tells it.
+async fn answer(host: Arc<Host>, c: UnixStream, stopping: watch::Receiver<bool>) -> Result<()> {
+    let counted = Arc::clone(&host);
     let (r, mut w) = c.into_split();
     let mut r = BufReader::new(r);
     if r.fill_buf().await?.is_empty() {
@@ -259,7 +301,8 @@ async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
     }
     let mut args = read_args(&mut r).await?;
     let cwd = (!args.is_empty()).then(|| PathBuf::from(args.remove(0)));
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut busy = None;
+    let (tx, rx) = mpsc::unbounded_channel();
     let (job, keep) = {
         let out = Out {
             to: Some(tx),
@@ -268,6 +311,7 @@ async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
         match request(&host, cwd, args) {
             Ok(cli) => {
                 let keep = matches!(cli.command, Command::Attach(_));
+                busy = keep.then(|| counted.attaching());
                 let out = Out {
                     json: cli.json,
                     ..out
@@ -300,13 +344,30 @@ async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
             }
         }
     };
+    relay(job, keep, rx, &mut r, &mut w, stopping).await?;
+    drop(busy);
+    Ok(())
+}
+
+/// Writes the lines of `job` from `rx` to the client on `r` and `w` until it ends, then its exit
+/// code. A client that goes away cancels the job unless `keep`; its lines then go to this
+/// daemon's own standard output and error. Once `stopping`, a write that takes [`LAST_WAIT`]
+/// gives the client up the same way, so a client that stops reading never holds the daemon.
+async fn relay(
+    job: tokio::task::JoinHandle<i32>,
+    keep: bool,
+    mut rx: mpsc::UnboundedReceiver<(Stream, String)>,
+    r: &mut (impl AsyncRead + Unpin),
+    w: &mut (impl AsyncWrite + Unpin),
+    mut stopping: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let mut gone = false;
     let mut probe = [0u8; 1];
     loop {
         tokio::select! {
             line = rx.recv() => {
                 let Some((to, s)) = line else { break };
-                if !gone && write_lines(&mut w, to, &s).await.is_err() {
+                if !gone && bounded(write_lines(w, to, &s), &mut stopping).await.is_err() {
                     gone = true;
                     if !keep {
                         job.abort();
@@ -331,9 +392,29 @@ async fn answer(host: Arc<Host>, c: UnixStream) -> Result<()> {
     }
     let code = job.await.unwrap_or(130);
     if !gone {
-        w.write_all(format!("x{code}\n").as_bytes()).await?;
+        bounded(w.write_all(format!("x{code}\n").as_bytes()), &mut stopping).await?;
     }
     Ok(())
+}
+
+/// Runs the write `f`, which fails once `stopping` has been set for [`LAST_WAIT`].
+async fn bounded(
+    f: impl Future<Output = std::io::Result<()>>,
+    stopping: &mut watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let give_up = async {
+        if stopping.wait_for(|s| *s).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(LAST_WAIT).await;
+    };
+    tokio::select! {
+        r = f => r,
+        () = give_up => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the client did not read its answer",
+        )),
+    }
 }
 
 /// SIGTERM and SIGINT.
@@ -561,5 +642,60 @@ mod tests {
         write_lines(&mut b, Stream::Out, "one\ntwo").await.unwrap();
         write_lines(&mut b, Stream::Err, "bad").await.unwrap();
         assert_eq!(b, b"oone\notwo\nebad\n");
+    }
+
+    /// A job that says `line` and exits 0, its output, and a client whose end holds `room`
+    /// bytes.
+    fn job_and_client(
+        line: &str,
+        room: usize,
+    ) -> (
+        tokio::task::JoinHandle<i32>,
+        mpsc::UnboundedReceiver<(Stream, String)>,
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send((Stream::Out, line.to_owned())).unwrap();
+        let job = tokio::spawn(async move {
+            drop(tx);
+            0
+        });
+        let (daemon, client) = tokio::io::duplex(room);
+        (job, rx, daemon, client)
+    }
+
+    #[tokio::test]
+    async fn an_answer_ends_only_once_the_client_has_its_last_line() {
+        let (job, rx, mut daemon, mut client) = job_and_client("published", 4);
+        let (_stop, stopping) = watch::channel(false);
+        let (mut r, mut w) = tokio::io::split(&mut daemon);
+        let relayed = relay(job, true, rx, &mut r, &mut w, stopping);
+        tokio::pin!(relayed);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut relayed)
+                .await
+                .is_err(),
+            "the answer, and so the attach's count, lasts while the client has not read it"
+        );
+        let mut got = vec![0u8; 13];
+        let (read, done) = tokio::join!(client.read_exact(&mut got), relayed);
+        read.unwrap();
+        done.unwrap();
+        assert_eq!(got, b"opublished\nx0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_daemon_gives_up_a_client_that_does_not_read() {
+        let (job, rx, mut daemon, _client) = job_and_client("published", 4);
+        let (stop, stopping) = watch::channel(false);
+        let (mut r, mut w) = tokio::io::split(&mut daemon);
+        stop.send_replace(true);
+        let began = tokio::time::Instant::now();
+
+        relay(job, true, rx, &mut r, &mut w, stopping).await.unwrap();
+
+        assert_eq!(began.elapsed(), LAST_WAIT);
     }
 }

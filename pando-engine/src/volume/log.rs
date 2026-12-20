@@ -93,6 +93,10 @@ pub(super) struct Log {
     pub(super) start: LogPos,
 }
 
+/// How long closing the log waits for the writer's generation take, which a store outage can
+/// hold up for many tries; then the log stays open, and the next open reads it.
+const TAKE_WAIT: Duration = RETRY_AFTER.saturating_mul(5);
+
 impl Log {
     pub(super) fn new(mode: LogMode, start: LogPos) -> Log {
         Log {
@@ -384,8 +388,35 @@ impl Inner {
     }
 
     /// Stops the log, waits for a record in flight, and records in the ref that this writer
-    /// appends no more records. Only once every flush is published; otherwise it does nothing.
+    /// appends no more records. Only once every flush is published and this writer has taken
+    /// the branch, whose ref version it needs: it waits at most [`TAKE_WAIT`] for the take, and
+    /// fails, leaving the log open for the next open to read, when the take does not end in
+    /// that time or another writer fenced this one. Without every flush published, or once the
+    /// volume stopped, it does nothing.
     pub(super) async fn close_log(&self) -> Result<()> {
+        let mut stop = self.stop.subscribe();
+        match tokio::time::timeout(TAKE_WAIT, self.taken(&mut stop)).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let up = self.up.lock();
+                return match (&up.error, up.fenced) {
+                    (Some(e), true) => Err(Error::Shared(Arc::clone(e))),
+                    (None, true) => Err(Error::Fenced {
+                        branch: self.name.clone(),
+                    }),
+                    (_, false) => Ok(()),
+                };
+            }
+            Err(_) => {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "this writer has not taken branch {} after {TAKE_WAIT:?}; is the store answering?",
+                        self.name
+                    ),
+                )));
+            }
+        }
         let seq = self.mem.lock().flush_seq;
         if *self.uploaded_seq.borrow() < seq {
             return Ok(());
@@ -937,6 +968,87 @@ mod tests {
         assert!(log_keys(&store).is_empty(), "no seal");
         assert_eq!(read(&b, data(7).len()).await, data(7));
         b.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_right_after_the_open_waits_for_the_generation_take() {
+        let (ports, store, _) = sim::ports(15);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let key = keys::reference("main");
+        store.hold(StoreOp::Update, &key);
+        let cache = Arc::new(Cache::open(&ports, Path::new("/a/cache")).await.unwrap());
+        let a = Volume::open_logged(&ports, cache, Path::new("/a"), "main", LogMode::Behind)
+            .await
+            .unwrap();
+        a.checkpoint().await.unwrap();
+
+        let (closed, ()) = tokio::join!(a.close_log(), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            store.release(StoreOp::Update, &key);
+        });
+
+        closed.unwrap();
+        a.wait_generation()
+            .await
+            .expect("the close did not fence the generation take");
+        let r = reference(&ports).await;
+        assert!(
+            r.log.is_some_and(|l| l.closed && l.generation == r.generation),
+            "{r:?}"
+        );
+        a.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_of_a_fenced_writer_says_so() {
+        let (ports, store, _) = sim::ports(16);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let key = keys::reference("main");
+        store.hold(StoreOp::Update, &key);
+        let mut writers = Vec::new();
+        for dir in ["/a", "/b"] {
+            let cache = Arc::new(Cache::open(&ports, &Path::new(dir).join("cache")).await.unwrap());
+            writers.push(
+                Volume::open_logged(&ports, cache, Path::new(dir), "main", LogMode::Behind)
+                    .await
+                    .unwrap(),
+            );
+        }
+        store.release(StoreOp::Update, &key);
+
+        let mut fenced = 0;
+        for w in &writers {
+            if let Err(e) = w.close_log().await {
+                assert!(e.to_string().contains("changed by another writer"), "{e}");
+                fenced += 1;
+            }
+        }
+
+        assert_eq!(fenced, 1, "the writer whose take lost is told");
+        for w in writers {
+            w.close().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_waits_for_the_generation_take_only_a_while() {
+        let (ports, store, _) = sim::ports(17);
+        Volume::create(&ports, "main", SIZE).await.unwrap();
+        let key = keys::reference("main");
+        store.hold(StoreOp::Update, &key);
+        let cache = Arc::new(Cache::open(&ports, Path::new("/a/cache")).await.unwrap());
+        let a = Volume::open_logged(&ports, cache, Path::new("/a"), "main", LogMode::Behind)
+            .await
+            .unwrap();
+        let t0 = tokio::time::Instant::now();
+
+        let e = a.close_log().await.unwrap_err();
+
+        assert_eq!(t0.elapsed(), TAKE_WAIT);
+        assert!(e.to_string().contains("has not taken branch main"), "{e}");
+        store.release(StoreOp::Update, &key);
+        a.wait_generation().await.unwrap();
+        a.close().await;
     }
 
     async fn record_waits_while_published(ports: &Ports, store: &SimStore, seed: u8) -> Volume {
