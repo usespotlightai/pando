@@ -793,7 +793,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
 
         store.set_latency(RTT);
-        store.take_calls();
+        store.record_calls(true);
         v.write_at(&[0x33; 4096], 3 * u64_from(CHUNK_SIZE)).await.unwrap();
         drop(v);
         let t0 = Instant::now();

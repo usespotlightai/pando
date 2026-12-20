@@ -2216,7 +2216,7 @@ mod tests {
         v.flush().await.unwrap();
         tokio::time::sleep(RTT / 10).await;
         v.write_at(&data(2, 10), 300_000).await.unwrap();
-        store.take_calls();
+        store.record_calls(true);
         let t0 = Instant::now();
         v.checkpoint().await.unwrap();
         let updates = store

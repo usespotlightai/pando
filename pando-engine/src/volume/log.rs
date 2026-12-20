@@ -1024,7 +1024,7 @@ mod tests {
         a.write_at(&data(1), 1000).await.unwrap();
         a.flush().await.unwrap();
         a.write_at(&data(2), 1000).await.unwrap();
-        store.take_calls();
+        store.record_calls(true);
         a.checkpoint_closing().await.unwrap();
         a.close_log().await.unwrap();
         a.close().await;
@@ -1053,7 +1053,7 @@ mod tests {
         let a = open(&ports, "/a", LogMode::Behind).await;
         a.write_at(&data(2), 1000).await.unwrap();
         a.checkpoint().await.unwrap();
-        store.take_calls();
+        store.record_calls(true);
         a.checkpoint_closing().await.unwrap();
         a.close_log().await.unwrap();
         a.close().await;
