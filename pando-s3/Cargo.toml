@@ -21,6 +21,10 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "sync", "time"] }
 parking_lot.workspace = true
 
+# Reads the TLS roots the HTTP client loads, to say when the host has none.
+[target.'cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))'.dependencies]
+rustls-native-certs.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }

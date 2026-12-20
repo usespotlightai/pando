@@ -1245,6 +1245,7 @@ dependencies = [
  "pando-engine",
  "pando-format",
  "parking_lot 0.13.0",
+ "rustls-native-certs",
  "serde_json",
  "tempfile",
  "thiserror",

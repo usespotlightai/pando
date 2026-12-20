@@ -8,7 +8,9 @@ daemon that crashed or drained, and it attaches the branch again after a reboot.
 
 Each [release](https://github.com/usespotlightai/pando/releases) has an archive for x86_64 and
 for aarch64 Linux, `install.sh`, and `SHA256SUMS` over all of them. The binaries need glibc
-2.39 or newer (Ubuntu 24.04, Debian 13) and a kernel with ublk. To install release 0.1.0:
+2.39 or newer (Ubuntu 24.04, Debian 13), a kernel with ublk, and CA certificates (the
+`ca-certificates` package, or `SSL_CERT_FILE` naming a PEM bundle) to reach the store over
+HTTPS. To install release 0.1.0:
 
 ```
 curl -fsSLO https://github.com/usespotlightai/pando/releases/download/v0.1.0/install.sh

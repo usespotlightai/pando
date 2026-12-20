@@ -288,7 +288,7 @@ impl S3Store {
                             http: true,
                         })
                     })
-                    .map_err(|e| map_err(&bucket, e).to_string());
+                    .map_err(|e| build_err(&bucket, e, host_has_roots));
                 let _ = tx.send(built);
             })
             .map_err(|e| StoreError::Permanent {
@@ -720,6 +720,39 @@ impl Backend {
     }
 }
 
+/// What a host with no TLS root certificates is told: the HTTP client fails to build, and
+/// `object_store` says only "builder error".
+const NO_ROOTS: &str = "no TLS root certificates found on this host: install ca-certificates, or set SSL_CERT_FILE to a PEM bundle";
+
+/// The message of the client build's failure `e`. `roots` says whether the host has a TLS root
+/// certificate; it is asked only when the HTTP client failed to build. Pando sets nothing else
+/// that fails the build (no proxy, CRLs or TLS versions), so an HTTP client error on a host with
+/// no roots is taken to be that.
+fn build_err(bucket: &str, e: object_store::Error, roots: impl FnOnce() -> bool) -> String {
+    if let object_store::Error::Generic {
+        store: "HTTP client", ..
+    } = e
+        && !roots()
+    {
+        return NO_ROOTS.to_string();
+    }
+    map_err(bucket, e).to_string()
+}
+
+/// Whether the host has a TLS root certificate where the HTTP client looks for one. On Linux and
+/// the BSDs `rustls-platform-verifier` loads them with `rustls-native-certs` and fails the build
+/// when it finds none; on Apple systems and Android it asks the OS.
+fn host_has_roots() -> bool {
+    #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
+    {
+        !rustls_native_certs::load_native_certs().certs.is_empty()
+    }
+    #[cfg(not(all(unix, not(target_os = "android"), not(target_vendor = "apple"))))]
+    {
+        true
+    }
+}
+
 fn map_err(key: &str, e: object_store::Error) -> StoreError {
     let key = key.to_string();
     match e {
@@ -862,6 +895,21 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+
+    #[test]
+    fn a_host_without_tls_roots_is_told_how_to_add_them() {
+        let built = || object_store::Error::Generic {
+            store: "HTTP client",
+            source: "builder error".into(),
+        };
+        assert_eq!(build_err("b", built(), || false), NO_ROOTS);
+        assert!(build_err("b", built(), || true).ends_with("builder error"));
+        let config = object_store::Error::Generic {
+            store: "S3",
+            source: "bad endpoint".into(),
+        };
+        assert!(build_err("b", config, || false).ends_with("bad endpoint"));
+    }
 
     async fn answer(mut c: TcpStream, status: &str, headers: &str, body: &str) {
         let mut req = Vec::new();
