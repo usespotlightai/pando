@@ -891,7 +891,9 @@ impl Volume {
 
     /// Records in the ref that this writer adds no more records to the log, so the next open
     /// reads none. Call it after [`Self::checkpoint`], when no more writes come; without every
-    /// flush published it does nothing.
+    /// flush published it does nothing. It fails, and the log stays open for the next open to
+    /// read, when another writer fenced this one or the writer has not taken the branch within
+    /// a few seconds, as during a store outage.
     pub async fn close_log(&self) -> Result<()> {
         self.inner.close_log().await
     }
