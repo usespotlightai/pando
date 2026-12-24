@@ -1450,7 +1450,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e, StoreError::Transient { .. }), "{e}");
         let tries = 1 + object_store::RetryConfig::default().max_retries;
-        assert_eq!(seen.load(Ordering::SeqCst), tries, "only `object_store` tries it again");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            tries,
+            "only `object_store` tries it again"
+        );
         let (s, _) = answering("412 Precondition Failed", "").await;
         let e = s
             .create("checkpoints/c", Bytes::from_static(b"v"))
