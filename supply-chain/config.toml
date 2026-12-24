@@ -103,7 +103,7 @@ version = "1.0.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.chrono]]
-version = "0.4.45"
+version = "0.4.46"
 criteria = "safe-to-deploy"
 
 [[exemptions.clap]]
@@ -359,10 +359,6 @@ version = "0.8.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.lock_api]]
-version = "0.4.14"
-criteria = "safe-to-deploy"
-
-[[exemptions.lock_api]]
 version = "0.5.0"
 criteria = "safe-to-deploy"
 
@@ -383,7 +379,7 @@ version = "1.2.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.object_store]]
-version = "0.14.2"
+version = "0.14.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.once_cell]]
@@ -399,15 +395,7 @@ version = "0.2.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.parking_lot]]
-version = "0.12.5"
-criteria = "safe-to-deploy"
-
-[[exemptions.parking_lot]]
 version = "0.13.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.parking_lot_core]]
-version = "0.9.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.parking_lot_core]]
@@ -435,7 +423,7 @@ version = "1.12.0"
 criteria = "safe-to-run"
 
 [[exemptions.quick-xml]]
-version = "0.41.0"
+version = "0.42.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.quinn]]
@@ -460,10 +448,6 @@ criteria = "safe-to-run"
 
 [[exemptions.rayon]]
 version = "1.12.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.redox_syscall]]
-version = "0.5.18"
 criteria = "safe-to-deploy"
 
 [[exemptions.redox_syscall]]
@@ -619,7 +603,7 @@ version = "0.8.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio]]
-version = "1.54.1"
+version = "1.55.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio-macros]]
@@ -740,6 +724,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.windows-interface]]
 version = "0.59.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows-link]]
+version = "0.101.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows-result]]

@@ -690,8 +690,9 @@ impl Backend {
     }
 
     /// Runs `read` again, after a pause that doubles each time, while the store answers it with
-    /// a conflict, which `object_store` does not retry. A list that conflicts fails as
-    /// [`object_store::Error::Generic`], which [`map_err`] already makes transient.
+    /// a conflict, which `object_store` retries only for a conditional write. A list that
+    /// conflicts fails as [`object_store::Error::Generic`], which [`map_err`] already makes
+    /// transient.
     async fn reading<T, F, R>(&self, read: F) -> object_store::Result<T>
     where
         F: Fn() -> R,
@@ -1448,7 +1449,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(e, StoreError::Transient { .. }), "{e}");
-        assert_eq!(seen.load(Ordering::SeqCst), 1, "a write is not tried again here");
+        let tries = 1 + object_store::RetryConfig::default().max_retries;
+        assert_eq!(seen.load(Ordering::SeqCst), tries, "only `object_store` tries it again");
         let (s, _) = answering("412 Precondition Failed", "").await;
         let e = s
             .create("checkpoints/c", Bytes::from_static(b"v"))
