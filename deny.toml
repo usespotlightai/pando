@@ -6,9 +6,7 @@ version = 2
 yanked = "deny"
 unmaintained = "all"
 unsound = "all"
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono, unmaintained, only through object_store" },
-]
+ignore = [{ id = "RUSTSEC-2026-0543", reason = "chrono, unmaintained, only through object_store" }]
 
 [licenses]
 version = 2
