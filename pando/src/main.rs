@@ -42,22 +42,20 @@ const DEFAULT_CACHE: &str = "/data/cache";
 struct Cli {
     #[command(flatten)]
     store: config::StoreArgs,
-    /// The local cache directory [default: /data/cache].
+    /// Local cache directory [default: /data/cache].
     #[arg(long, global = true)]
     cache: Option<PathBuf>,
-    /// At most this much disk for the objects the cache keeps of what is in the store, with a
-    /// K, M, G or T suffix (0: no limit). Writes not uploaded yet stay whatever their size.
+    /// Limit the disk space used by cached objects. Use K, M, G or T for units, or 0 for no limit.
+    /// Pending uploads stay on disk even when the cache exceeds this limit.
     #[arg(long, global = true, value_parser = parse_cache_budget, default_value = "0")]
     cache_budget: u64,
-    /// The socket of the host daemon: `serve` listens on it, and every other command is sent
-    /// to the daemon on it and runs there.
+    /// Use this socket for the host daemon. `serve` listens here and clients send commands here.
     #[arg(long, global = true, env = "PANDO_SOCKET")]
     socket: Option<PathBuf>,
     /// Threads for CPU work (hashing, compression).
     #[arg(long, global = true, default_value_t = 8)]
     cpu_threads: usize,
-    /// Report on standard output in JSON lines, one object with an `event` field each, as
-    /// docs/cli.md lists them; every other line goes to standard error.
+    /// Write one JSON object per event to stdout. Send diagnostics to stderr. See docs/cli.md.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -66,14 +64,14 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Lists the branches in the store: name, size, writer generation and root. With BRANCH,
-    /// reads that one branch's ref only, and lists nothing when the store has no such branch.
+    /// List branches with their size, writer generation and root. Specify BRANCH to look up only
+    /// that branch. If it doesn’t exist, the result is empty.
     Refs { branch: Option<String> },
-    /// Creates an empty branch of SIZE bytes.
+    /// Create an empty branch of SIZE bytes.
     Init { name: String, size: u64 },
-    /// Creates a branch with the bytes of a disk image.
+    /// Create a branch from a disk image.
     Import { name: String, image: PathBuf },
-    /// Copies branch SRC, or checkpoint SRC with --checkpoint, to a new branch DST.
+    /// Copy branch SRC to a new branch DST. Use --checkpoint to copy a checkpoint instead.
     Branch {
         src: String,
         dst: String,
@@ -85,8 +83,8 @@ enum Command {
         #[arg(long, value_parser = parse_duration, default_value = "15s")]
         max_age: Duration,
     },
-    /// Freezes the published root of branch SRC as checkpoint NAME. A checkpoint never changes;
-    /// GC keeps what it reaches until it is deleted.
+    /// Save the published root of branch SRC as immutable checkpoint NAME. Garbage collection
+    /// retains all data the checkpoint references until you delete it.
     Checkpoint {
         src: String,
         name: String,
@@ -94,29 +92,28 @@ enum Command {
         #[arg(long, value_parser = parse_duration, default_value = "15s")]
         max_age: Duration,
     },
-    /// Lists the checkpoints: name, size, the branch it was taken from and root.
+    /// List checkpoints with their name, size, source branch and root.
     Checkpoints,
-    /// Deletes a checkpoint; what only it reaches goes at the next GC.
+    /// Delete a checkpoint. The next garbage collection removes data only this checkpoint uses.
     DeleteCheckpoint { name: String },
-    /// Runs the host daemon on --socket: it keeps the store's connections, the cache and the
-    /// checkpoints it read for the commands sent to it. Devices it serves stop with it;
-    /// `attach --recover` takes them over.
+    /// Start the host daemon on --socket. It reuses store connections and caches checkpoints.
+    /// Devices stop when the daemon stops. Use `attach --recover` to take them over.
     Serve,
-    /// Moves branch DST to the root of branch SRC, as a merge does. A writer still attached to
-    /// DST is fenced, and what it had not published is dropped.
+    /// Move branch DST to the root of SRC. This fences any attached writer on DST and discards
+    /// its unpublished writes.
     Advance { dst: String, src: String },
-    /// Deletes a branch; its segments go at the next GC that finds them unreached.
+    /// Delete a branch. Garbage collection removes its segments once nothing references them.
     Delete { name: String },
-    /// Builds this host's base image of a branch's root before any branch asks.
+    /// Build a local base image for the branch’s root in advance.
     Base {
         name: String,
-        /// The directory of the host's base images.
+        /// Directory for local base images.
         #[arg(long)]
         dir: PathBuf,
         #[arg(long, default_value_t = 16)]
         parallel: usize,
     },
-    /// Builds the base image of each new root of the branches this host's branches were copied from.
+    /// Build local base images as the source branches of this host’s copies get new roots.
     Follow {
         #[arg(long)]
         dir: PathBuf,
@@ -135,59 +132,52 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
-    /// Deletes segments no branch reaches and change lists no branch reads.
+    /// Find unreferenced segments and unused change lists. Use --delete to remove them.
     Gc {
-        /// Delete what is dead; without it GC only reports.
+        /// Delete unused objects. Without this flag, GC only reports them.
         #[arg(long)]
         delete: bool,
-        /// Keep segments uploaded less than this long ago, with what they depend on.
+        /// Keep segments newer than this age and all their dependencies.
         #[arg(long, value_parser = parse_duration, default_value = "24h")]
         keep_young: Duration,
         /// Mark again after this long; branch copies must finish within it.
         #[arg(long, value_parser = parse_duration, default_value = "30s")]
         validate: Duration,
-        /// Delete even from a store that keeps no earlier versions of what it deletes, so no
-        /// delete can be undone. Without it, `--delete` refuses such a store.
+        /// Allow --delete on a store without versioning. Deleted data cannot be recovered.
         #[arg(long, requires = "delete")]
         unversioned: bool,
     },
-    /// Shows what the store holds.
+    /// Show store contents.
     Stat,
-    /// Serves a branch as a block device until `detach`, then publishes it.
+    /// Expose a branch as a block device until `detach` publishes it.
     Attach(device::AttachArgs),
-    /// Stops the device of an attached branch; returns once the branch is published, or fails
-    /// with why the daemon could not publish it. When `--publish-wait` runs out first, it
-    /// exits with 75: the daemon may still be publishing, and `detach` again waits for it.
+    /// Stop the device and wait for the branch to publish. If --publish-wait expires, detach
+    /// exits with status 75. Publishing may still be in progress. Run `detach` again to wait.
     Detach(device::DetachArgs),
-    /// Publishes what an attached branch holds while its device keeps serving; returns once
-    /// the store has every write the daemon acknowledged before the request.
+    /// Publish an attached branch without stopping its device. Wait for the store to receive
+    /// all writes acknowledged before this request.
     Publish(device::PublishArgs),
-    /// Reports how each branch attached on this host stands, one line each: the device or
-    /// mount, the branch, how far its uploads are behind its flushes, and its state.
+    /// Show the device or mount, branch, upload lag and state for each local attachment.
     Status(device::StatusArgs),
-    /// Grows an attached branch and the devices over it while it serves. The file system on
-    /// it keeps its size until it is grown too, with resize2fs for ext4.
+    /// Expand an attached branch and its devices online. Resize the file system separately.
+    /// For ext4, use resize2fs.
     Resize(device::ResizeArgs),
-    /// Reports whether this host can attach branches: ublk with user recovery, device-mapper,
-    /// and the loop devices and FUSE of `attach --fuse`, each with what to do about it. Exits
-    /// with 6 when neither `attach --device` nor `attach --fuse` can work here.
+    /// Check support for ublk recovery, device-mapper, loop devices and FUSE. Exit with status 6
+    /// if neither `attach --device` nor `attach --fuse` can work on this host.
     CheckHost,
-    /// Deletes everything under the store's prefix (its branches, checkpoints, segments, logs
-    /// and format marker), as when an org leaves. Detach the prefix's branches on every host
-    /// first: it fails if objects appear while it runs. It never deletes a whole bucket. In a
-    /// versioned bucket the noncurrent versions stay until the bucket's lifecycle rule expires
-    /// them.
+    /// Delete all branches, checkpoints, segments, logs and the format marker under the store
+    /// prefix. Detach all its branches on every host first. New objects cause the purge to fail.
+    /// The bucket remains. Older versions expire according to the bucket’s lifecycle policy.
     Purge {
-        /// The prefix of --remote again, so that the command names what it deletes twice.
+        /// Repeat the --remote prefix to confirm which data to delete.
         #[arg(long)]
         confirm: String,
     },
-    /// Serves Docker's volume plugin API, so `docker volume create -d pando` makes a volume
-    /// backed by a branch. It runs each command on the `pando serve` of the volume's store and
-    /// mounts the volumes' file systems. Runs as root, as docs/hosts.md sets it up.
+    /// Run the Docker volume plugin as root. The plugin uses each store’s `pando serve` daemon
+    /// to manage branch-backed volumes and mounts their file systems. See docs/hosts.md.
     VolumePlugin(volume::PluginArgs),
-    /// Asks the volume plugin on this host to checkpoint a volume, delete a checkpoint or list
-    /// them; root and the plugin's group (docker) may.
+    /// Create, delete or list volume checkpoints on this host. Requires root or membership
+    /// in the plugin’s control group (docker by default).
     Volume(volume::ClientArgs),
 }
 
@@ -310,7 +300,7 @@ pub(crate) fn parse_duration(s: &str) -> Result<Duration> {
         "s" | "" => Duration::from_secs(n),
         "m" => Duration::from_secs(n * 60),
         "h" => Duration::from_secs(n * 3600),
-        _ => bail!("duration {s:?}: the unit must be ms, s, m or h"),
+        _ => bail!("Invalid duration {s:?}. Use ms, s, m or h."),
     })
 }
 
@@ -331,7 +321,7 @@ pub(crate) fn parse_size(s: &str) -> Result<u64> {
         "M" => 20,
         "G" => 30,
         "T" => 40,
-        _ => bail!("size {s:?}: the unit must be K, M, G or T"),
+        _ => bail!("Invalid size {s:?}. Use K, M, G or T."),
     };
     n.checked_mul(1 << shift)
         .with_context(|| format!("size {s:?} is too large"))
@@ -854,11 +844,11 @@ async fn versions_kept(store: &dyn pando_engine::ports::Store) -> Result<()> {
     if !store
         .keeps_versions()
         .await
-        .context("finding out whether the store keeps earlier versions, which needs write access")?
+        .context("Couldn’t check bucket versioning. This check requires write access")?
     {
         bail!(
-            "the store keeps no earlier versions, so a wrong delete could not be undone: turn on \
-             versioning for the bucket (docs/hosts.md), or pass --unversioned"
+            "Bucket versioning is off. Deleted data can’t be recovered. Enable versioning \
+             (see docs/hosts.md) or pass --unversioned to allow permanent deletion."
         );
     }
     Ok(())

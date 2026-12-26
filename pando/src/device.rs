@@ -152,7 +152,7 @@ pub(crate) struct AttachArgs {
     /// device-mapper device to it. Needs --dm.
     #[arg(long)]
     pub(crate) images: Option<PathBuf>,
-    /// The directory of the branches' local state: journals and upload state.
+    /// Directory for local branch journals and upload state.
     #[arg(long, default_value = "/data/state")]
     pub(crate) state: PathBuf,
     /// Start the image as a clone of this host's base image of the root the branch opened at.
@@ -170,7 +170,7 @@ pub(crate) struct AttachArgs {
     /// Also snapshot once this many bytes were written since the last snapshot (0: never).
     #[arg(long, default_value_t = 64 << 20)]
     pub(crate) snapshot_bytes: u64,
-    /// Also snapshot once writes came and none came for this long (0s: never).
+    /// After a write, take a snapshot if no more writes arrive for this long (0s: never).
     #[arg(long, value_parser = crate::parse_duration, default_value = "0s")]
     pub(crate) snapshot_idle: Duration,
     /// Snapshots read the written chunks from the image instead of cloning them when they hold
@@ -180,7 +180,7 @@ pub(crate) struct AttachArgs {
     /// Parallel fetches for the recording of earlier first reads (0: none).
     #[arg(long, default_value_t = 32)]
     pub(crate) prefetch: usize,
-    /// Also fetch the metadata of an ext4 file system on the branch with the --prefetch fetches.
+    /// Include ext4 file system metadata when using --prefetch.
     #[arg(long, default_value_t = true, action = ArgAction::Set)]
     pub(crate) metadata: bool,
     /// Record this mount's first reads for the next mount.
@@ -211,8 +211,8 @@ pub(crate) struct AttachArgs {
     /// log in the store has it (not with --images); `off` leaves it to the next upload.
     #[arg(long, value_enum, default_value_t = Log::Behind)]
     pub(crate) log: Log,
-    /// How long a read, write or strict flush of the device waits on the store before it
-    /// fails with EIO, so no process hangs while the store is unreachable (0: for good).
+    /// Limit how long reads, writes and strict flushes wait for the store before returning EIO.
+    /// Set to 0 to wait indefinitely.
     #[arg(long, value_parser = crate::parse_duration, default_value = "30s")]
     pub(crate) store_wait: Duration,
 }
@@ -238,10 +238,10 @@ impl From<Log> for pando_engine::LogMode {
 /// Which device `detach` stops.
 #[derive(Args, Debug)]
 pub(crate) struct DetachArgs {
-    /// The ublk device the branch is served as, /dev/ublkbN.
+    /// The branch’s ublk device (/dev/ublkbN).
     #[arg(long, required_unless_present = "fuse", conflicts_with = "fuse")]
     pub(crate) device: Option<PathBuf>,
-    /// The FUSE mount directory the branch is served in (`attach --fuse`). The daemon lets go
+    /// The branch’s FUSE mount directory (`attach --fuse`). The daemon lets go
     /// of its loop device, unmounts and publishes.
     #[arg(long, conflicts_with = "dm")]
     pub(crate) fuse: Option<PathBuf>,
@@ -249,7 +249,7 @@ pub(crate) struct DetachArgs {
     #[arg(long)]
     pub(crate) dm: Option<String>,
     /// Stop the device even while a file system on it is mounted or a program holds it open.
-    /// The file system loses the writes it has not flushed.
+    /// Any unflushed writes will be lost.
     #[arg(long)]
     pub(crate) force: bool,
     /// How long to wait for the daemon to publish the branch and let go of the device.
@@ -260,10 +260,10 @@ pub(crate) struct DetachArgs {
 /// Which attached branches `status` reports on: one, or every one on this host.
 #[derive(Args, Debug)]
 pub(crate) struct StatusArgs {
-    /// The ublk device the branch is served as, /dev/ublkbN.
+    /// The branch’s ublk device (/dev/ublkbN).
     #[arg(long, conflicts_with = "fuse")]
     pub(crate) device: Option<PathBuf>,
-    /// The FUSE mount directory the branch is served in (`attach --fuse`).
+    /// The branch’s FUSE mount directory (`attach --fuse`).
     #[arg(long)]
     pub(crate) fuse: Option<PathBuf>,
 }
@@ -271,10 +271,10 @@ pub(crate) struct StatusArgs {
 /// Which attached branch `publish` publishes.
 #[derive(Args, Debug)]
 pub(crate) struct PublishArgs {
-    /// The ublk device the branch is served as, /dev/ublkbN.
+    /// The branch’s ublk device (/dev/ublkbN).
     #[arg(long, required_unless_present = "fuse", conflicts_with = "fuse")]
     pub(crate) device: Option<PathBuf>,
-    /// The FUSE mount directory the branch is served in (`attach --fuse`).
+    /// The branch’s FUSE mount directory (`attach --fuse`).
     #[arg(long)]
     pub(crate) fuse: Option<PathBuf>,
 }
@@ -282,10 +282,10 @@ pub(crate) struct PublishArgs {
 /// Which attached branch `resize` grows, and to what size.
 #[derive(Args, Debug)]
 pub(crate) struct ResizeArgs {
-    /// The ublk device the branch is served as, /dev/ublkbN.
+    /// The branch’s ublk device (/dev/ublkbN).
     #[arg(long, required_unless_present = "fuse", conflicts_with = "fuse")]
     pub(crate) device: Option<PathBuf>,
-    /// The FUSE mount directory the branch is served in (`attach --fuse`).
+    /// The branch’s FUSE mount directory (`attach --fuse`).
     #[arg(long)]
     pub(crate) fuse: Option<PathBuf>,
     /// The new size: bytes, or a number with K, M, G or T (powers of 1024). Branches only grow.
