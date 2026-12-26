@@ -193,17 +193,16 @@ impl ClientArgs {
 
 #[derive(Subcommand, Debug)]
 enum Call {
-    /// Publishes volume VOLUME, mounted or not, and freezes it as checkpoint NAME of its
-    /// store. A mounted volume's file system is synced first; the checkpoint holds what it
-    /// held then, as a crash would leave it.
+    /// Publish VOLUME and create checkpoint NAME in its store. If the volume is mounted,
+    /// sync its file system first. The checkpoint is crash-consistent.
     Checkpoint { volume: String, name: String },
-    /// Deletes checkpoint NAME of a store.
+    /// Delete checkpoint NAME from the specified store.
     DeleteCheckpoint {
         #[arg(long)]
         store: String,
         name: String,
     },
-    /// Lists the checkpoints of a store.
+    /// List checkpoints in the specified store.
     Checkpoints {
         #[arg(long)]
         store: String,
@@ -1355,7 +1354,7 @@ impl<H: Host> Driver for Plugin<H> {
                 return Ok(());
             }
             bail!(
-                "volume {name} is there already, as branch {} of store {}",
+                "Volume {name} already exists as branch {} in store {}.",
                 r.branch,
                 r.store
             );
@@ -1370,7 +1369,7 @@ impl<H: Host> Driver for Plugin<H> {
             let size;
             let args: Vec<&OsStr> = match &o.start {
                 Start::Existing => bail!(
-                    "store {} has no branch {}: say where it starts with -o from=<branch>, \
+                    "Store {} has no branch {}. To create it, use -o from=<branch>, \
                      -o checkpoint=<checkpoint> or -o size=<bytes>",
                     o.store,
                     o.branch
@@ -1413,7 +1412,7 @@ impl<H: Host> Driver for Plugin<H> {
         };
         let Ok(mut ops) = Arc::clone(&v.ops).try_lock_owned() else {
             return Err(crate::exit::InUse(format!(
-                "volume {name} is being attached, published or checkpointed; try again"
+                "Volume {name} is busy attaching, publishing or creating a checkpoint. Try again."
             ))
             .into());
         };
@@ -1485,10 +1484,10 @@ impl<H: Host> Driver for Plugin<H> {
         self.bring_up(&v).await?;
         if caller.gone() {
             drop(self.start_release(name, v, Release::Idle, Some(ops)));
-            bail!("volume {name}: the caller left before the mount ended, so it is not kept");
+            bail!("The client disconnected before volume {name} finished mounting. The mount won’t be kept.");
         }
         if !self.join(&v, id).await? {
-            bail!("volume {name} is not mounted after its mount");
+            bail!("Volume {name} is still unmounted after the mount command finished.");
         }
         Ok(self.mount_dir(name))
     }
@@ -1634,20 +1633,17 @@ fn not_served(e: &anyhow::Error) -> bool {
 /// The error of a command that exited with `code`: the message of its `error` event, and the
 /// kind its exit status gives.
 fn failed(code: u8, events: &[Value], args: &[&OsStr]) -> anyhow::Error {
-    let message = events
-        .iter()
-        .rev()
-        .find(|e| e["event"] == "error")
-        .and_then(|e| e["message"].as_str())
-        .map_or_else(
-            || {
-                let cmd: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
-                format!("pando {} exited with {code}", cmd.join(" "))
-            },
-            str::to_owned,
-        );
+    let event = events.iter().rev().find(|e| e["event"] == "error");
+    let message = event.and_then(|e| e["message"].as_str()).map_or_else(
+        || {
+            let cmd: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+            format!("pando {} exited with {code}", cmd.join(" "))
+        },
+        str::to_owned,
+    );
     Failed {
         failure: Failure::from_code(code),
+        reason: event.and_then(|e| serde_json::from_value(e["reason"].clone()).ok()),
         message,
     }
     .into()
@@ -1669,6 +1665,26 @@ mod tests {
 
     use super::*;
     use crate::{Cli, Command};
+
+    #[test]
+    fn checkpoint_reasons_survive_the_daemon_and_plugin() {
+        for (error, reason) in [
+            (
+                pando_engine::Error::CheckpointMissing("base".into()),
+                "checkpoint-not-found",
+            ),
+            (
+                pando_engine::Error::CheckpointExists("snap".into()),
+                "checkpoint-exists",
+            ),
+        ] {
+            let event = Failure::event(&anyhow::Error::new(error).context("store"));
+            let forwarded = Failure::event(&failed(1, &[event], &[]).context("plugin"));
+            assert_eq!(forwarded["reason"], reason);
+            assert_eq!(forwarded["kind"], "failed");
+            assert_eq!(forwarded["code"], 1);
+        }
+    }
 
     /// A host whose stores, devices and mounts are sets, and whose `publish`, `checkpoint`,
     /// `attach` and `detach` wait while a test holds their gate.

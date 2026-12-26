@@ -85,7 +85,7 @@ impl StoreArgs {
             bail!("--remote must be s3://<prefix>");
         };
         let Some(bucket) = &self.bucket else {
-            bail!("an s3:// store needs S3_BUCKET");
+            bail!("Set S3_BUCKET to the bucket name for this s3:// store.");
         };
         let config = S3Config {
             bucket: bucket.clone(),
@@ -116,7 +116,9 @@ impl StoreArgs {
             },
             Source::File => {
                 let Some(path) = &self.credentials_file else {
-                    bail!("S3_CREDENTIALS=file needs S3_CREDENTIALS_FILE or --credentials-file");
+                    bail!(
+                        "Set S3_CREDENTIALS_FILE or pass --credentials-file when using S3_CREDENTIALS=file."
+                    );
                 };
                 Credentials::File { path: path.clone() }
             }
@@ -125,8 +127,8 @@ impl StoreArgs {
                     (var("S3_ACCESS_KEY_ID"), var("S3_SECRET_ACCESS_KEY"))
                 else {
                     bail!(
-                        "an s3:// store needs S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, \
-                         or S3_CREDENTIALS=instance, aws or file"
+                        "Set S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, \
+                         or set S3_CREDENTIALS to instance, aws or file."
                     );
                 };
                 Credentials::Keys {

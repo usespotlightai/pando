@@ -19,6 +19,11 @@ drained prints `drained` instead:
 {"code":3,"event":"error","kind":"in-use","message":"/dev/ublkb1 is in use: mount /mnt/w. Unmount it…"}
 ```
 
+Checkpoint errors can also include a `reason` field. Use `checkpoint-not-found` for a missing
+source checkpoint and `checkpoint-exists` for a name conflict. Both keep exit status 1 and
+`kind: "failed"`. Older daemons may omit `reason`. Docker only accepts a string in `Err`,
+so the volume plugin prefixes missing checkpoint errors with `[pando:checkpoint-not-found]`.
+
 ## Exit statuses
 
 | Status | `kind` | Means |

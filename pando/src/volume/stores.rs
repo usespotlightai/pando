@@ -33,10 +33,12 @@ pub(crate) struct CreateOptions {
 pub(crate) fn create_options(name: &str, opts: &BTreeMap<String, String>) -> Result<CreateOptions> {
     for k in opts.keys() {
         if !["store", "branch", "from", "checkpoint", "size"].contains(&k.as_str()) {
-            bail!("unknown option {k:?}: the options are store, branch, from, checkpoint and size");
+            bail!("Unknown option {k:?}. Use store, branch, from, checkpoint or size.");
         }
     }
-    let store = opts.get("store").context("name the store with -o store=<name>")?;
+    let store = opts
+        .get("store")
+        .context("Specify a store with -o store=<name>.")?;
     valid("store", store)?;
     let branch = opts.get("branch").map_or(name, String::as_str);
     valid("branch", branch)?;
@@ -52,12 +54,12 @@ pub(crate) fn create_options(name: &str, opts: &BTreeMap<String, String>) -> Res
     if let Some(s) = opts.get("size") {
         let n = crate::parse_size(s)?;
         if n == 0 {
-            bail!("size must be more than 0");
+            bail!("Volume size must be greater than zero.");
         }
         starts.push(Start::Size(n));
     }
     if starts.len() > 1 {
-        bail!("give at most one of from, checkpoint and size");
+        bail!("Specify at most one of from, checkpoint or size.");
     }
     Ok(CreateOptions {
         store: store.clone(),
@@ -76,8 +78,8 @@ pub(crate) fn valid(what: &str, v: &str) -> Result<()> {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     if !first_ok || !rest_ok || v.len() > 128 {
         bail!(
-            "{what} {v:?}: use letters, digits, '_', '.' and '-', starting with a letter or digit, \
-             at most 128 of them"
+            "Invalid {what} name {v:?}. Start with an ASCII letter or digit. Use up to 128 ASCII \
+             letters, digits, underscores, periods or hyphens."
         );
     }
     Ok(())

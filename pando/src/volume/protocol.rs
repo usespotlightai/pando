@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::http::{Answer, Caller, Request};
-use crate::exit::Failure;
+use crate::exit::{Failure, Reason};
 
 /// A volume as Docker's `Get` and `List` report it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +90,11 @@ fn answer(status: u16, v: &Value) -> Answer {
 }
 
 fn docker_err(e: &anyhow::Error) -> Answer {
-    answer(500, &json!({"Err": format!("{e:#}")}))
+    let prefix = match Reason::of(e) {
+        Some(Reason::CheckpointNotFound) => "[pando:checkpoint-not-found] ",
+        _ => "",
+    };
+    answer(500, &json!({"Err": format!("{prefix}{e:#}")}))
 }
 
 fn mountpoint(p: Option<&PathBuf>) -> String {
@@ -372,6 +376,16 @@ mod tests {
                 "unmount v1 abc",
                 "remove v1",
             ]
+        );
+    }
+
+    #[test]
+    fn docker_marks_missing_checkpoints_and_keeps_the_legacy_suffix() {
+        let e = anyhow::Error::new(pando_engine::Error::CheckpointMissing("base".into())).context("copy");
+        let body: Value = serde_json::from_slice(&docker_err(&e).body).unwrap();
+        assert_eq!(
+            body["Err"],
+            "[pando:checkpoint-not-found] copy: no checkpoint base"
         );
     }
 

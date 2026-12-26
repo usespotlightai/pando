@@ -283,7 +283,7 @@ fn no_branch(name: &str) -> Error {
 }
 
 fn no_checkpoint(name: &str) -> Error {
-    Error::Corrupt(format!("no checkpoint {name}"))
+    Error::CheckpointMissing(name.to_owned())
 }
 
 #[cfg(test)]

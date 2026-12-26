@@ -120,6 +120,7 @@ impl<K: Eq + Hash + Clone> Claim<'_, K> {
             | Error::Corrupt(_)
             | Error::SegmentExists(_)
             | Error::RefExists(_)
+            | Error::CheckpointMissing(_)
             | Error::CheckpointExists(_)
             | Error::Cancelled) => Arc::new(e),
         });

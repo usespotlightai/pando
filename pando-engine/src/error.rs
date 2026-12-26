@@ -63,6 +63,9 @@ pub enum Error {
     /// A branch creation found the branch's ref taken.
     #[error("ref {0} already exists")]
     RefExists(String),
+    /// The requested checkpoint does not exist in this store.
+    #[error("no checkpoint {0}")]
+    CheckpointMissing(String),
     /// A checkpoint creation found the name taken.
     #[error("checkpoint {0} already exists")]
     CheckpointExists(String),
@@ -91,6 +94,7 @@ impl Error {
             | Error::Corrupt(_)
             | Error::SegmentExists(_)
             | Error::RefExists(_)
+            | Error::CheckpointMissing(_)
             | Error::CheckpointExists(_)
             | Error::Cancelled) => e,
         }

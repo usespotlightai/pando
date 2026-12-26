@@ -6,6 +6,42 @@ use pando_engine::ports::StoreError;
 use crate::Drained;
 use crate::device::StillPublishing;
 
+/// Checkpoint errors callers can act on independently of the message and exit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Reason {
+    CheckpointNotFound,
+    CheckpointExists,
+}
+
+impl Reason {
+    pub(crate) fn of(e: &anyhow::Error) -> Option<Self> {
+        e.chain().find_map(|cause| {
+            if let Some(remote) = cause.downcast_ref::<Failed>() {
+                return remote.reason;
+            }
+            match cause.downcast_ref::<Error>()?.kind() {
+                Error::CheckpointMissing(_) => Some(Self::CheckpointNotFound),
+                Error::CheckpointExists(_) => Some(Self::CheckpointExists),
+                Error::Fenced { .. }
+                | Error::Remade { .. }
+                | Error::ChunkLost { .. }
+                | Error::Store(_)
+                | Error::Format(_)
+                | Error::UnknownFormat { .. }
+                | Error::Io(_)
+                | Error::BeyondEnd
+                | Error::Shrink { .. }
+                | Error::Corrupt(_)
+                | Error::SegmentExists(_)
+                | Error::RefExists(_)
+                | Error::Cancelled
+                | Error::Shared(_) => None,
+            }
+        })
+    }
+}
+
 /// Why a command failed, as its exit status says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
@@ -69,12 +105,16 @@ impl Failure {
     /// The `--json` line that reports `e`.
     pub(crate) fn event(e: &anyhow::Error) -> serde_json::Value {
         let f = Failure::of(e);
-        serde_json::json!({
+        let mut event = serde_json::json!({
             "event": "error",
             "kind": f.name(),
             "code": f.code(),
             "message": format!("{e:#}"),
-        })
+        });
+        if let Some(reason) = Reason::of(e) {
+            event["reason"] = serde_json::json!(reason);
+        }
+        event
     }
 }
 
@@ -114,6 +154,7 @@ fn store(e: &StoreError) -> Option<Failure> {
 #[derive(Debug)]
 pub(crate) struct Failed {
     pub(crate) failure: Failure,
+    pub(crate) reason: Option<Reason>,
     pub(crate) message: String,
 }
 
